@@ -2,6 +2,14 @@ let enable = ref true
 
 let is_enabled () = !enable
 
+(* The number of domains of a pool, including the one running it. More than about 16
+   domains make compilation slower: idle workers spin, and every minor collection stops
+   all domains. HAXE_NUM_DOMAINS overrides the default. *)
+let num_domains =
+	match (try int_of_string_opt (Sys.getenv "HAXE_NUM_DOMAINS") with Not_found -> None) with
+	| Some n when n > 0 -> n
+	| _ -> min 16 (Domain.recommended_domain_count ())
+
 let run_parallel_for num_domains ?(chunk_size=0) length f =
 	if not !enable then begin
 		for i = 0 to length - 1 do
@@ -86,7 +94,7 @@ let run_in_new_pool timer_ctx f =
 	if not !enable then
 		f None
 	else
-		let pool = Timer.time timer_ctx ["domainslib";"setup"] (Domainslib.Task.setup_pool ~num_domains:(Domain.recommended_domain_count() - 1)) () in
+		let pool = Timer.time timer_ctx ["domainslib";"setup"] (Domainslib.Task.setup_pool ~num_domains:(num_domains - 1)) () in
 		Std.finally (fun () -> Timer.time timer_ctx ["domainslib";"teardown"] Domainslib.Task.teardown_pool pool) (Domainslib.Task.run pool) (fun () -> f (Some pool))
 
 let run_with_pool mp f =

@@ -42,7 +42,7 @@ let create_version () =
 	}
 
 let create verbose is_server =
-	let pool = Parallel.ManagedPool.create (fun () -> Domainslib.Task.setup_pool ~num_domains:(Domain.recommended_domain_count() - 1) ()) in
+	let pool = Parallel.ManagedPool.create (fun () -> Domainslib.Task.setup_pool ~num_domains:(Parallel.num_domains - 1) ()) in
 	{
 		is_server;
 		version = create_version ();
