@@ -336,25 +336,45 @@ let write_mappings ctx smap =
 		   source after reading it successfully, so errors still emit null. *)
 		let chunk = Bytes.create 16384 in
 		let content = Buffer.create 16384 in
+		(* On repeated compilations compare the actual bytes, including files
+		   supplied by macro positions that aren't tracked by the server. *)
+		let cache =
+			if ctx.com.compilation_step > 1 then Some (ctx.com.cs#start_source_map (List.length sources))
+			else None
+		in
 		let rec read ch =
 			let n = input ch chunk 0 (Bytes.length chunk) in
 			if n > 0 then begin
-				StringHelper.add_escaped content (Bytes.unsafe_to_string chunk) n;
+				(match cache with
+				| None -> StringHelper.add_escaped content (Bytes.unsafe_to_string chunk) n
+				| Some _ -> Buffer.add_subbytes content chunk 0 n);
 				read ch
 			end
 		in
 		let read_source file =
 			Buffer.clear content;
 			let ch = open_in_bin file in
-			Std.finally (fun () -> close_in ch) read ch
+			Std.finally (fun () -> close_in ch) read ch;
+			match cache with
+			| None -> None
+			| Some (previous,current) ->
+				let raw = Buffer.contents content in
+				let entry = match Hashtbl.find_opt previous file with
+					| Some ((old,_) as entry) when old = raw -> entry
+					| _ -> raw,StringHelper.s_escape raw
+				in
+				Hashtbl.add current file entry;
+				Some (snd entry)
 		in
 		output_string channel "\"sourcesContent\":[";
 		List.iteri (fun i s ->
 			if i > 0 then output_char channel ',';
 			match read_source s with
-			| () ->
+			| source ->
 				output_char channel '"';
-				Buffer.output_buffer channel content;
+				(match source with
+				| None -> Buffer.output_buffer channel content
+				| Some s -> output_string channel s);
 				output_char channel '"'
 			| exception _ -> output_string channel "null"
 		) sources;

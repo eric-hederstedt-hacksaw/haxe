@@ -107,6 +107,7 @@ class cache = object(self)
 	val haxelib : (string list, string list) Hashtbl.t = Hashtbl.create 0
 	val directories : (string, cached_directory list) Hashtbl.t = Hashtbl.create 0
 	val native_libs : (string,cached_native_lib) Hashtbl.t = Hashtbl.create 0
+	val mutable source_contents : (string,string * string) Hashtbl.t = Hashtbl.create 0
 	val mutable tasks : (server_task PriorityQueue.t) = PriorityQueue.Empty
 
 	(* contexts *)
@@ -224,6 +225,12 @@ class cache = object(self)
 	method get_native_lib key =
 		try Some (Hashtbl.find native_libs key)
 		with Not_found -> None
+
+	(* Retain at most the sources of the last map, even across different builds. *)
+	method start_source_map size =
+		let previous = source_contents in
+		source_contents <- Hashtbl.create size;
+		previous,source_contents
 
 	(* tasks *)
 
