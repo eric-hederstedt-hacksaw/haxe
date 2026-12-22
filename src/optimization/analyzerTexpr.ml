@@ -531,7 +531,7 @@ module Fusion = struct
 			let u = usage vars v in
 			u.reads = 0 && u.writes = 0
 		in
-		actx.with_timer ["<-";"fusion";"infer_from_texpr"] (fun () -> infer_from_texpr vars e);
+		AnalyzerTypes.time_pass actx ["<-";"fusion";"infer_from_texpr"] (infer_from_texpr vars) e;
 		(* Handles block-level expressions, e.g. by removing side-effect-free ones and recursing into compound constructs like
 		   array or object declarations. The resulting element list is reversed.
 		   INFO: `el` is a reversed list of expressions in a block.
@@ -595,8 +595,10 @@ module Fusion = struct
 			| [] ->
 				acc
 		in
-		let block_element ?(loop_bottom=false) acc el =
-			actx.with_timer ["<-";"fusion";"block_element"] (fun () -> block_element ~loop_bottom acc el)
+		let block_element =
+			if not !Timer.measure_times then block_element else
+			fun ?(loop_bottom=false) acc el ->
+				AnalyzerTypes.time_pass actx ["<-";"fusion";"block_element"] (block_element ~loop_bottom acc) el
 		in
 		let can_be_fused v e =
 			let {reads = num_uses; writes = num_writes} = usage vars v in
@@ -798,9 +800,7 @@ module Fusion = struct
 					| _ ->
 						Type.map_expr replace e
 			in
-			let replace e =
-				actx.with_timer ["<-";"fusion";"fuse";"replace"] (fun () -> replace e)
-			in
+			let replace = AnalyzerTypes.time_pass actx ["<-";"fusion";"fuse";"replace"] replace in
 			begin try
 				let rec loop acc el = match el with
 					| e :: el ->
@@ -969,9 +969,7 @@ module Fusion = struct
 			| [] ->
 				acc
 		in
-		let fuse acc el =
-			actx.with_timer ["<-";"fusion";"fuse"] (fun () -> fuse [] el)
-		in
+		let fuse = AnalyzerTypes.time_pass actx ["<-";"fusion";"fuse"] (fuse []) in
 		let rec loop e = match e.eexpr with
 			| TWhile(condition,{ eexpr = TBlock el; etype = t; epos = p },flag) ->
 				let condition = loop condition
@@ -987,11 +985,11 @@ module Fusion = struct
 			let el = List.rev_map loop el in
 			let el = block_element ~loop_bottom:loop_body [] el in
 			(* fuse flips element order, but block_element doesn't care and flips it back *)
-			let el = fuse [] el in
+			let el = fuse el in
 			let el = block_element [] el in
 			let rec fuse_loop el =
 				changed := false;
-				let el = fuse [] el in
+				let el = fuse el in
 				let el = block_element [] el in
 				if !changed then fuse_loop el else el
 			in

@@ -573,7 +573,6 @@ type analyzer_context = {
 	config : AnalyzerConfig.t;
 	graph : Graph.t;
 	temp_var_name : string;
-	with_timer : 'a . string list -> (unit -> 'a) -> 'a;
 	identifier : string;
 	mutable entry : BasicBlock.t;
 	mutable has_unbound : bool;
@@ -583,3 +582,19 @@ type analyzer_context = {
 	mutable name_stack : string list;
 	mutable did_optimize : bool;
 }
+
+let with_timer level identifier s f arg =
+	let name = match level with
+		| 1 -> "analyzer" :: s
+		| 2 when identifier = "" -> "analyzer" :: s
+		| 2 -> "analyzer" :: s @ [identifier]
+		| _ -> ["analyzer"]
+	in
+	let timer = Timer.timer name in
+	let r = f arg in
+	timer();
+	r
+
+(* When timing is disabled return the pass itself, without a wrapper per call. *)
+let time_pass ctx s f =
+	if !Timer.measure_times then with_timer ctx.config.detail_times ctx.identifier s f else f

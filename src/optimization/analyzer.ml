@@ -927,18 +927,11 @@ module Run = struct
 	open AnalyzerConfig
 	open Graph
 
-	let with_timer level identifier s f =
-		let name = match level with
-			| 0 -> ["analyzer"]
-			| 1 -> "analyzer" :: s
-			| 2 when identifier = "" -> "analyzer" :: s
-			| 2 -> "analyzer" :: s @ [identifier]
-			| _ -> ["analyzer"] (* whatever *)
-		in
-		let timer = Timer.timer name in
-		let r = f() in
-		timer();
-		r
+	let field_identifier config c name =
+		if !Timer.measure_times && config.detail_times = 2 then
+			s_type_path c.cl_path ^ "." ^ name
+		else
+			""
 
 	let create_analyzer_context com config identifier e =
 		let g = Graph.create e.etype e.epos in
@@ -949,9 +942,6 @@ module Run = struct
 			(* For CPP we want to use variable names which are "probably" not used by users in order to
 			   avoid problems with the debugger, see https://github.com/HaxeFoundation/hxcpp/issues/365 *)
 			temp_var_name = (match com.platform with Cpp -> "_hx_tmp" | _ -> "tmp");
-			with_timer = (fun s f ->
-				with_timer config.detail_times identifier s f
-			);
 			identifier = identifier;
 			entry = g.g_unreachable;
 			has_unbound = false;
@@ -968,7 +958,7 @@ module Run = struct
 
 	let there actx e =
 		if actx.com.debug then add_debug_expr actx "initial" e;
-		let e = actx.with_timer ["->";"filter-apply"] (fun () -> TexprFilter.apply actx.com e) in
+		let e = time_pass actx ["->";"filter-apply"] (TexprFilter.apply actx.com) e in
 		if actx.com.debug then add_debug_expr actx "after filter-apply" e;
 		let tf,t,is_real_function = match e.eexpr with
 			| TFunction tf ->
@@ -980,18 +970,18 @@ module Run = struct
 				let tf = { tf_args = []; tf_type = t; tf_expr = e; } in
 				tf,tfun [] t,false
 		in
-		actx.with_timer ["->";"from-texpr"] (fun () -> AnalyzerTexprTransformer.from_tfunction actx tf t e.epos);
+		time_pass actx ["->";"from-texpr"] (AnalyzerTexprTransformer.from_tfunction actx tf t) e.epos;
 		is_real_function
 
 	let back_again actx is_real_function =
-		let e = actx.with_timer ["<-";"to-texpr"] (fun () -> AnalyzerTexprTransformer.to_texpr actx) in
+		let e = time_pass actx ["<-";"to-texpr"] AnalyzerTexprTransformer.to_texpr actx in
 		if actx.com.debug then add_debug_expr actx "after to-texpr" e;
 		DynArray.iter (fun vi ->
 			vi.vi_var.v_extra <- vi.vi_extra;
 		) actx.graph.g_var_infos;
-		let e = if actx.config.fusion then actx.with_timer ["<-";"fusion"] (fun () -> Fusion.apply actx e) else e in
+		let e = if actx.config.fusion then time_pass actx ["<-";"fusion"] (Fusion.apply actx) e else e in
 		if actx.com.debug then add_debug_expr actx "after fusion" e;
-		let e = actx.with_timer ["<-";"cleanup"] (fun () -> Cleanup.apply actx.com e) in
+		let e = time_pass actx ["<-";"cleanup"] (Cleanup.apply actx.com) e in
 		if actx.com.debug then add_debug_expr actx "after cleanup" e;
 		let e = if is_real_function then
 			e
@@ -1045,16 +1035,16 @@ module Run = struct
 
 	let run_on_expr actx e =
 		let is_real_function = there actx e in
-		actx.with_timer ["->";"idom"] (fun () -> Graph.infer_immediate_dominators actx.graph);
-		actx.with_timer ["->";"infer_scopes"] (fun () -> Graph.infer_scopes actx.graph);
-		actx.with_timer ["->";"var writes"] (fun () -> Graph.infer_var_writes actx.graph);
+		time_pass actx ["->";"idom"] Graph.infer_immediate_dominators actx.graph;
+		time_pass actx ["->";"infer_scopes"] Graph.infer_scopes actx.graph;
+		time_pass actx ["->";"var writes"] Graph.infer_var_writes actx.graph;
 		if actx.com.debug then Graph.check_integrity actx.graph;
 		if actx.config.optimize && not actx.has_unbound then begin
 			actx.did_optimize <- true;
-			actx.with_timer ["optimize";"ssa-apply"] (fun () -> Ssa.apply actx);
-			if actx.config.const_propagation then actx.with_timer ["optimize";"const-propagation"] (fun () -> ConstPropagation.apply actx);
-			if actx.config.copy_propagation then actx.with_timer ["optimize";"copy-propagation"] (fun () -> CopyPropagation.apply actx);
-			actx.with_timer ["optimize";"local-dce"] (fun () -> LocalDce.apply actx);
+			time_pass actx ["optimize";"ssa-apply"] Ssa.apply actx;
+			if actx.config.const_propagation then time_pass actx ["optimize";"const-propagation"] ConstPropagation.apply actx;
+			if actx.config.copy_propagation then time_pass actx ["optimize";"copy-propagation"] CopyPropagation.apply actx;
+			time_pass actx ["optimize";"local-dce"] LocalDce.apply actx;
 		end;
 		back_again actx is_real_function
 
@@ -1068,7 +1058,7 @@ module Run = struct
 	let run_on_field com config c cf = match cf.cf_expr with
 		| Some e when not (is_ignored cf.cf_meta) && not (Typecore.is_removable_field com cf) && not (has_class_field_flag cf CfPostProcessed) ->
 			let config = update_config_from_meta com config cf.cf_meta in
-			let actx = create_analyzer_context com config (Printf.sprintf "%s.%s" (s_type_path c.cl_path) cf.cf_name) e in
+			let actx = create_analyzer_context com config (field_identifier config c cf.cf_name) e in
 			let debug() =
 				print_endline (Printf.sprintf "While analyzing %s.%s" (s_type_path c.cl_path) cf.cf_name);
 				List.iter (fun (s,e) ->
@@ -1121,7 +1111,7 @@ module Run = struct
 			| Some e ->
 				let tf = { tf_args = []; tf_type = e.etype; tf_expr = e; } in
 				let e = mk (TFunction tf) (tfun [] e.etype) e.epos in
-				let actx = create_analyzer_context com {config with optimize = false} (Printf.sprintf "%s.__init__" (s_type_path c.cl_path)) e in
+				let actx = create_analyzer_context com {config with optimize = false} (field_identifier config c "__init__") e in
 				let e = run_on_expr actx e in
 				let e = match e.eexpr with
 					| TFunction tf -> tf.tf_expr
@@ -1142,9 +1132,9 @@ module Run = struct
 		let config = get_base_config com in
 		with_timer config.detail_times "" ["other"] (fun () ->
 			if config.optimize && config.purity_inference then
-				with_timer config.detail_times "" ["optimize";"purity-inference"] (fun () -> Purity.infer com);
+				with_timer config.detail_times "" ["optimize";"purity-inference"] Purity.infer com;
 			List.iter (run_on_type com config) types
-		)
+		) ()
 end
 ;;
 Typecore.analyzer_run_on_expr_ref := (fun com identifier e ->
