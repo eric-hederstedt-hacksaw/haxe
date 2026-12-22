@@ -39,6 +39,7 @@ type dce = {
 	mutable marked_fields : tclass_field list;
 	mutable marked_maybe_fields : tclass_field list;
 	marked_constructors : tclass array;
+	marked_core_types : metadata array;
 	mutable t_stack : t list;
 	mutable ts_stack : t list;
 	mutable features : (string,(tclass * tclass_field * bool) list) Hashtbl.t;
@@ -233,6 +234,32 @@ and mark_abstract dce a = if not (Meta.has Meta.Used a.a_meta) then begin
 	a.a_meta <- (mk_used_meta a.a_pos) :: a.a_meta
 end
 
+(* Core types occur throughout expression trees. A cached metadata list
+   certifies all three flags; replacing the list invalidates the hit. *)
+and mark_core_type dce a =
+	let meta = a.a_meta in
+	let slot = a.a_pos.pmin land (Array.length dce.marked_core_types - 1) in
+	if meta != [] && dce.marked_core_types.(slot) == meta then
+		true
+	else if Meta.has Meta.CoreType meta && not (Meta.has Meta.MultiType meta) then begin
+		mark_abstract dce a;
+		dce.marked_core_types.(slot) <- a.a_meta;
+		true
+	end else
+		false
+
+and mark_params dce p = function
+	| [] -> ()
+	| t :: tl ->
+		mark_t dce p t;
+		mark_params dce p tl
+
+and mark_args dce p = function
+	| [] -> ()
+	| (_,_,t) :: tl ->
+		mark_t dce p t;
+		mark_args dce p tl
+
 (* No stack search or push for types with nothing left to mark. *)
 and mark_t dce p t =
 	(* Look through resolved wrappers for the leaf checks, but keep the
@@ -245,8 +272,7 @@ and mark_t dce p t =
 	| TDynamic _ | TAnon _ | TMono {tm_type = None} -> ()
 	| TInst(c,[]) when Meta.has Meta.Used c.cl_meta -> ()
 	| TEnum(e,[]) when Meta.has Meta.Used e.e_meta -> ()
-	| TAbstract(a,[]) when Meta.has Meta.CoreType a.a_meta && not (Meta.has Meta.MultiType a.a_meta) ->
-		mark_abstract dce a
+	| TAbstract(a,[]) when mark_core_type dce a -> ()
 	| _ when on_stack t dce.t_stack -> ()
 	| _ ->
 		dce.t_stack <- t :: dce.t_stack;
@@ -254,18 +280,18 @@ and mark_t dce p t =
 		| TInst({cl_kind = KTypeParameter tl} as c,pl) ->
 			if not (Meta.has Meta.Used c.cl_meta) then begin
 				c.cl_meta <- (mk_used_meta c.cl_pos) :: c.cl_meta;
-				List.iter (mark_t dce p) tl;
+				mark_params dce p tl;
 			end;
-			List.iter (mark_t dce p) pl
+			mark_params dce p pl
 		| TInst(c,pl) ->
 			mark_class dce c;
-			List.iter (mark_t dce p) pl
+			mark_params dce p pl
 		| TFun(args,ret) ->
-			List.iter (fun (_,_,t) -> mark_t dce p t) args;
+			mark_args dce p args;
 			mark_t dce p ret
 		| TEnum(e,pl) ->
 			mark_enum dce e;
-			List.iter (mark_t dce p) pl
+			mark_params dce p pl
 		| TAbstract(a,pl) when Meta.has Meta.MultiType a.a_meta ->
 			begin try
 				mark_t dce p (snd (AbstractCast.find_multitype_specialization dce.com a pl p))
@@ -274,7 +300,7 @@ and mark_t dce p t =
 			end
 		| TAbstract(a,pl) ->
 			mark_abstract dce a;
-			List.iter (mark_t dce p) pl;
+			mark_params dce p pl;
 			if not (Meta.has Meta.CoreType a.a_meta) then
 				mark_t dce p (Abstract.get_underlying_type a pl)
 		| TLazy _ | TDynamic _ | TType _ | TAnon _ | TMono _ -> ()
@@ -537,7 +563,7 @@ and expr dce e =
 		mark_directly_used_class dce c;
 		field dce c "new" false;
 		List.iter dce.follow_expr el;
-		List.iter (mark_t dce e.epos) pl;
+		mark_params dce e.epos pl;
 	| TVar (v,e1) ->
 		opt dce.follow_expr e1;
 		mark_t dce e.epos v.v_type;
@@ -893,6 +919,7 @@ let run com main mode =
 		marked_fields = [];
 		marked_maybe_fields = [];
 		marked_constructors = Array.make 1024 null_class;
+		marked_core_types = Array.make 64 [];
 		t_stack = [];
 		ts_stack = [];
 		features = Hashtbl.create 0;

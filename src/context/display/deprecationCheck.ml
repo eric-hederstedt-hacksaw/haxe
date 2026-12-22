@@ -34,11 +34,12 @@ let print_deprecation_message dctx meta s p_usage =
 	in
 	warn_deprecation dctx s p_usage
 
-let check_meta dctx meta s p_usage =
-	try
-		print_deprecation_message dctx (Meta.get Meta.Deprecated meta) s p_usage;
-	with Not_found ->
-		()
+let rec check_meta dctx meta s p_usage =
+	match meta with
+	| [] -> ()
+	| ((Meta.Deprecated,_,_) as entry) :: _ ->
+		(try print_deprecation_message dctx entry s p_usage with Not_found -> ())
+	| _ :: rest -> check_meta dctx rest s p_usage
 
 let check_cf com cf p = check_meta com cf.cf_meta "field" p
 
