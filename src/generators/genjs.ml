@@ -169,6 +169,14 @@ let add_feature ctx = Common.add_feature ctx.com
 
 let unsupported p = abort "This expression cannot be compiled to Javascript" p
 
+let base64_digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+let rec write_vlq buf vlq =
+	let digit = vlq land 31 in
+	let next = vlq asr 5 in
+	Rbuffer.add_char buf base64_digits.[if next > 0 then digit lor 32 else digit];
+	if next > 0 then write_vlq buf next
+
 let encode_mapping smap pos =
 	if smap.print_comma then
 		Rbuffer.add_char smap.mappings ','
@@ -176,33 +184,7 @@ let encode_mapping smap pos =
 		smap.print_comma <- true;
 
 	let base64_vlq number =
-		let encode_digit digit =
-			let chars = [|
-				'A';'B';'C';'D';'E';'F';'G';'H';'I';'J';'K';'L';'M';'N';'O';'P';
-				'Q';'R';'S';'T';'U';'V';'W';'X';'Y';'Z';'a';'b';'c';'d';'e';'f';
-				'g';'h';'i';'j';'k';'l';'m';'n';'o';'p';'q';'r';'s';'t';'u';'v';
-				'w';'x';'y';'z';'0';'1';'2';'3';'4';'5';'6';'7';'8';'9';'+';'/'
-			|] in
-			Array.unsafe_get chars digit
-		in
-		let to_vlq number =
-			if number < 0 then
-				((-number) lsl 1) + 1
-			else
-				number lsl 1
-		in
-		let rec loop vlq =
-			let shift = 5 in
-			let base = 1 lsl shift in
-			let mask = base - 1 in
-			let continuation_bit = base in
-			let digit = vlq land mask in
-			let next = vlq asr shift in
-			Rbuffer.add_char smap.mappings (encode_digit (
-				if next > 0 then digit lor continuation_bit else digit));
-			if next > 0 then loop next else ()
-		in
-		loop (to_vlq number)
+		write_vlq smap.mappings (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
 	in
 
 	base64_vlq (smap.output_current_col - smap.output_last_col);
@@ -301,9 +283,17 @@ let write_mappings ctx smap =
 		(String.concat "," (List.map (fun s -> "\"file:///" ^ to_url s ^ "\"") sources)) ^
 		"],\n");
 	if Common.defined ctx.com Define.SourceMapContent then begin
-		output_string channel ("\"sourcesContent\":[" ^
-			(String.concat "," (List.map (fun s -> try "\"" ^ StringHelper.s_escape (Std.input_file ~bin:true s) ^ "\"" with _ -> "null") sources)) ^
-			"],\n");
+		output_string channel "\"sourcesContent\":[";
+		List.iteri (fun i s ->
+			if i > 0 then output_char channel ',';
+			match StringHelper.s_escape (Std.input_file ~bin:true s) with
+			| content ->
+				output_char channel '"';
+				output_string channel content;
+				output_char channel '"'
+			| exception _ -> output_string channel "null"
+		) sources;
+		output_string channel "],\n";
 	end;
 	output_string channel "\"names\":[],\n";
 	output_string channel "\"mappings\":\"";
@@ -2146,4 +2136,3 @@ let generate com =
 	flush ctx;
 	Option.may (fun chan -> close_out chan) ctx.chan
 	)
-
