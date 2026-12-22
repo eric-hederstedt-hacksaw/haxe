@@ -168,6 +168,12 @@ let create_shape ctx key l =
 	};
 	proto,slots
 
+let rec fill_fields fields slots i = function
+	| [] -> ()
+	| (_,v) :: rest ->
+		fields.(slots.(i)) <- v;
+		fill_fields fields slots (i + 1) rest
+
 let encode_obj_s l =
 	let ctx = get_ctx() in
 	let cache = ctx.object_shapes in
@@ -182,10 +188,18 @@ let encode_obj_s l =
 		| _ -> create_shape ctx key l
 	in
 	let fields = Array.make (Array.length slots) vnull in
-	List.iteri (fun i (_,v) -> fields.(slots.(i)) <- v) l;
+	fill_fields fields slots 0 l;
 	vobject {ofields = fields; oproto = OProto proto}
 
 (* Enum values *)
+
+(* Most macro enum constructors and argument lists have very few values. *)
+let value_array (vl : value list) = match vl with
+	| [] -> [||]
+	| [a] -> [|a|]
+	| [a;b] -> [|a;b|]
+	| [a;b;c] -> [|a;b;c|]
+	| _ -> Array.of_list vl
 
 let encode_enum_value path i vl pos =
 	venum_value {
@@ -229,7 +243,7 @@ let encode_enum i pos index pl =
 		| IFunctionKind -> key_haxe_macro_FunctionKind
 		| IStringLiteralKind -> key_haxe_macro_StringLiteralKind
 	in
-	encode_enum_value key index (Array.of_list pl) pos
+	encode_enum_value key index (value_array pl) pos
 
 (* Instances *)
 
@@ -258,7 +272,7 @@ let encode_vector_instance v =
 	VVector v
 
 let encode_array l =
-	encode_array_instance (EvalArray.create (Array.of_list l))
+	encode_array_instance (EvalArray.create (value_array l))
 
 let encode_array_a a =
 	encode_array_instance (EvalArray.create a)
@@ -304,31 +318,37 @@ let fake_proto path =
 	proto.pvalue <- vprototype proto;
 	proto
 
+(* These fieldless macro prototypes have no context-specific state. *)
+let unsafe_proto = fake_proto key_haxe_macro_Unsafe
+let position_proto = fake_proto key_haxe_macro_Position
+let lazytype_proto = fake_proto key_haxe_macro_LazyType
+let tdecl_proto = fake_proto key_haxe_macro_TypeDecl
+
 let encode_unsafe o =
 	vinstance {
 		ifields = [||];
-		iproto = fake_proto key_haxe_macro_Unsafe;
+		iproto = unsafe_proto;
 		ikind = IRef (Obj.repr o);
 	}
 
 let encode_pos p =
 	vinstance {
 		ifields = [||];
-		iproto = fake_proto key_haxe_macro_Position;
+		iproto = position_proto;
 		ikind = IPos p;
 	}
 
 let encode_lazytype t f =
 	vinstance {
 		ifields = [||];
-		iproto = fake_proto key_haxe_macro_LazyType;
+		iproto = lazytype_proto;
 		ikind = ILazyType(t,f);
 	}
 
 let encode_tdecl t =
 	vinstance {
 		ifields = [||];
-		iproto = fake_proto key_haxe_macro_TypeDecl;
+		iproto = tdecl_proto;
 		ikind = ITypeDecl t;
 	}
 
