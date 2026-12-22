@@ -1,9 +1,34 @@
 {
-open Json
+open EvalValue
 
-(* Read unescaped JSON directly from the input bytes. Build the tree before
-   registering any eval field names so falling back has no side effects. *)
+(* Scalars and array storage are safe to build during parsing. Object creation
+   registers names, so defer it until the entire input has been accepted. *)
 exception Fallback
+
+type t =
+	| Value of value
+	| Array of int * t list
+	| Object of (string * t) list
+
+let make_array len rev =
+	(* Fill ready arrays backwards instead of reversing and retaining the
+	   list. Defer arrays containing objects to preserve registration order,
+	   and oversized allocations so malformed input can still fall back. *)
+	if len > Sys.max_array_length || List.exists (function Value _ -> false | _ -> true) rev then
+		Array (len,List.rev rev)
+	else begin
+		let a = Array.make len vnull in
+		let rec fill i = function
+			| [] -> ()
+			| Value v :: rest -> a.(i) <- v; fill (i - 1) rest
+			| _ -> assert false
+		in
+		fill (len - 1) rev;
+		Value (EvalEncode.encode_array_a a)
+	end
+
+let integer_value i =
+	if Int32.to_int (Int32.of_int i) = i then vint i else vfloat (float_of_int i)
 
 let number decimal lexbuf =
 	let first = lexbuf.Lexing.lex_start_pos in
@@ -24,15 +49,15 @@ let number decimal lexbuf =
 		done;
 		if decimal then
 			let f = float_of_int !n in
-			JFloat ((if negative then -.f else f) /. float_of_int !scale)
+			vfloat ((if negative then -.f else f) /. float_of_int !scale)
 		else
-			JInt (if negative then - !n else !n)
+			integer_value (if negative then - !n else !n)
 	end else
 		let s = Lexing.lexeme lexbuf in
-		if decimal then JFloat (float_of_string s) else
+		if decimal then vfloat (float_of_string s) else
 		match int_of_string_opt s with
-		| Some i -> JInt i
-		| None -> JFloat (float_of_string s)
+		| Some i -> integer_value i
+		| None -> vfloat (float_of_string s)
 }
 
 let space = [' ' '\t' '\r' '\n']
@@ -54,22 +79,22 @@ let scalar =
 
 rule value = parse
 	| space+ { value lexbuf }
-	| "null" { JNull }
-	| "true" { JBool true }
-	| "false" { JBool false }
-	| '"' (scalar* as s) '"' { JString s }
-	| integer { number false lexbuf }
-	| decimal { number true lexbuf }
-	| exponent as s { JFloat (float_of_string s) }
-	| '[' space* ']' { JArray [] }
-	| '[' { array [value lexbuf] lexbuf }
-	| '{' space* '}' { JObject [] }
+	| "null" { Value vnull }
+	| "true" { Value vtrue }
+	| "false" { Value vfalse }
+	| '"' (scalar* as s) '"' { Value (EvalEncode.encode_string s) }
+	| integer { Value (number false lexbuf) }
+	| decimal { Value (number true lexbuf) }
+	| exponent as s { Value (vfloat (float_of_string s)) }
+	| '[' space* ']' { Value (EvalEncode.encode_array_a [||]) }
+	| '[' { array 1 [value lexbuf] lexbuf }
+	| '{' space* '}' { Object [] }
 	| '{' { field [] lexbuf }
 	| _ | eof { raise Fallback }
 
-and array acc = parse
-	| space* ',' { array (value lexbuf :: acc) lexbuf }
-	| space* ']' { JArray (List.rev acc) }
+and array len acc = parse
+	| space* ',' { array (len + 1) (value lexbuf :: acc) lexbuf }
+	| space* ']' { make_array len acc }
 	| _ | eof { raise Fallback }
 
 and field acc = parse
@@ -81,7 +106,7 @@ and field acc = parse
 
 and object_sep acc = parse
 	| space* ',' { field acc lexbuf }
-	| space* '}' { JObject (List.rev acc) }
+	| space* '}' { Object (List.rev acc) }
 	| _ | eof { raise Fallback }
 
 and finish = parse
