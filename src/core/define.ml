@@ -58,7 +58,7 @@ let infos ?user_defines d =
 		(def, infos, Compiler))
 
 let get_define_key d =
-	match (infos d) with (s,_) -> s
+	fst (DefineList.infos d)
 
 let get_documentation user_defines d =
 	let t, data = infos ~user_defines:user_defines d in

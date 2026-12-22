@@ -660,8 +660,8 @@ let insert_save_stacks tctx =
 		(fun e ->
 			(* The saved expression tree is immutable, but fields can get new
 			   bodies and the metadata on catch variables can change. *)
-			match tctx.curfield.cf_expr_without_try with
-			| Some saved when saved == e -> e
+			match tctx.curfield.cf_saved_expr with
+			| Some saved when saved.se_expr == e && not saved.se_has_try -> e
 			| _ -> if contains_insertion_points e then run e else e
 		)
 

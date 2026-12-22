@@ -203,6 +203,12 @@ and texpr = {
 	epos : pos;
 }
 
+and saved_field_expr = {
+	se_expr : texpr;
+	se_has_try : bool;
+	mutable se_deprecation_sites : texpr list option;
+}
+
 and tclass_field = {
 	mutable cf_name : string;
 	mutable cf_type : t;
@@ -214,7 +220,7 @@ and tclass_field = {
 	mutable cf_params : type_params;
 	mutable cf_expr : texpr option;
 	mutable cf_expr_unoptimized : texpr option;
-	mutable cf_expr_without_try : texpr option;
+	mutable cf_saved_expr : saved_field_expr option;
 	mutable cf_overloads : tclass_field list;
 	mutable cf_flags : int;
 }

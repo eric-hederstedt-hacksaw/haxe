@@ -56,47 +56,75 @@ let check_module_type com mt p = match mt with
 	| TEnumDecl en -> check_enum com en p
 	| _ -> ()
 
-let run_on_expr com e =
+let iter_sites visit e =
 	let rec expr e = match e.eexpr with
-		| TField(e1,fa) ->
+		| TConst _ | TLocal _ | TIdent _ | TContinue | TBreak ->
+			()
+		| TField(e1,FDynamic _) ->
+			expr e1
+		| TField(e1,_) ->
 			expr e1;
-			begin match fa with
-				| FStatic(c,cf) | FInstance(c,_,cf) ->
-					check_class com c e.epos;
-					check_cf com cf e.epos
-				| FAnon cf ->
-					check_cf com cf e.epos
-				| FClosure(co,cf) ->
-					(match co with None -> () | Some (c,_) -> check_class com c e.epos);
-					check_cf com cf e.epos
-				| FEnum(en,ef) ->
-					check_enum com en e.epos;
-					check_ef com ef e.epos;
-				| _ ->
-					()
-			end
-		| TNew(c,_,el) ->
+			visit e
+		| TNew(_,_,el) ->
 			List.iter expr el;
-			check_class com c e.epos;
-			begin match c.cl_constructor with
-				(* The AST doesn't carry the correct overload for TNew, so let's ignore this case... (#8557). *)
-				| Some cf when cf.cf_overloads = [] -> check_cf com cf e.epos
-				| _ -> ()
-			end
-		| TTypeExpr(mt) | TCast(_,Some mt) ->
-			check_module_type com mt e.epos
-		| TMeta((Meta.Deprecated,_,_) as meta,e1) ->
-			print_deprecation_message com meta "field" e1.epos;
-			expr e1;
+			visit e
+		| TTypeExpr _ | TCast(_,Some _) ->
+			visit e
+		| TMeta((Meta.Deprecated,_,_),e1) ->
+			visit e;
+			expr e1
 		| _ ->
 			Type.iter expr e
 	in
 	expr e
 
+let check_site com e = match e.eexpr with
+	| TField(_,(FStatic(c,cf) | FInstance(c,_,cf) | FClosure(Some (c,_),cf))) ->
+		check_class com c e.epos;
+		check_cf com cf e.epos
+	| TField(_,(FAnon cf | FClosure(None,cf))) ->
+		check_cf com cf e.epos
+	| TField(_,FEnum(en,ef)) ->
+		check_enum com en e.epos;
+		check_ef com ef e.epos
+	| TNew(c,_,_) ->
+		check_class com c e.epos;
+		begin match c.cl_constructor with
+			(* The AST doesn't carry the correct overload for TNew, so let's ignore this case... (#8557). *)
+			| Some cf when cf.cf_overloads = [] -> check_cf com cf e.epos
+			| _ -> ()
+		end
+	| TTypeExpr mt | TCast(_,Some mt) ->
+		check_module_type com mt e.epos
+	| TMeta(meta,e1) ->
+		print_deprecation_message com meta "field" e1.epos
+	| _ ->
+		die "" __LOC__
+
+let run_on_expr com e = iter_sites (check_site com) e
+
 let run_on_field dctx cf =
 	match cf.cf_expr with
 	| Some e when not (Meta.has Meta.Deprecated cf.cf_meta) ->
-		run_on_expr {dctx with field_meta = cf.cf_meta} e
+		let dctx = {dctx with field_meta = cf.cf_meta} in
+		(* Only index restored bodies. Their expression trees are immutable,
+		   but the metadata and constructor overloads have to be checked anew. *)
+		begin match cf.cf_saved_expr with
+		| Some saved when saved.se_expr == e ->
+			begin match saved.se_deprecation_sites with
+			| Some sites ->
+				List.iter (check_site dctx) sites
+			| None ->
+				let sites = ref [] in
+				iter_sites (fun site ->
+					sites := site :: !sites;
+					check_site dctx site
+				) e;
+				saved.se_deprecation_sites <- Some (List.rev !sites)
+			end
+		| _ ->
+			run_on_expr dctx e
+		end
 	| _ ->
 		()
 
@@ -114,10 +142,5 @@ let run com =
 	) com.types
 
 let check_is com cl_meta cf_meta name meta p =
-	let dctx = {
-		com = com;
-		class_meta = cl_meta;
-		field_meta = cf_meta;
-	} in
-	if is_next dctx.com && name = "is" && not (Meta.has Meta.Deprecated meta) then
-		warn_deprecation dctx "Using \"is\" as an identifier is deprecated" p
+	if name = "is" && is_next com && not (Meta.has Meta.Deprecated meta) then
+		warn_deprecation {com; class_meta = cl_meta; field_meta = cf_meta} "Using \"is\" as an identifier is deprecated" p

@@ -830,7 +830,7 @@ let create compilation_step cs version args =
 		load_extern_type = [];
 		defines = {
 			defines_signature = None;
-			values = PMap.empty;
+			values = PMap.create String.compare;
 		};
 		user_defines = Hashtbl.create 0;
 		user_metas = Hashtbl.create 0;
@@ -1265,7 +1265,7 @@ let adapt_defines_to_macro_context defines =
 	let to_remove = List.fold_left (fun acc (_, d) -> ("flash" ^ d) :: acc) to_remove flash_versions in
 	let macro_defines = {
 		values = PMap.foldi (fun k v acc ->
-			if List.mem k to_remove then acc else PMap.add k v acc) defines.values PMap.empty;
+			if List.mem k to_remove then acc else PMap.add k v acc) defines.values (PMap.create String.compare);
 		defines_signature = None
 	} in
 	Define.define macro_defines Define.Macro;

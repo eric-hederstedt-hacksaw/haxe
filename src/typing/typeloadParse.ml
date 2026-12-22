@@ -196,7 +196,7 @@ so it should be avoided if backwards-compatibility with earlier versions is need
 								cf_params = [];
 								cf_expr = None;
 								cf_expr_unoptimized = None;
-								cf_expr_without_try = None;
+								cf_saved_expr = None;
 								cf_overloads = [];
 								cf_flags = set_flag 0 (int_of_class_field_flag CfPublic);
 							};

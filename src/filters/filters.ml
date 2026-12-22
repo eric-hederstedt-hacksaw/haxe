@@ -877,10 +877,13 @@ let save_class_state ctx t =
 			add_class_field_flag f CfPostProcessed;
 			f,f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params
 		in
-		let mk_field_restore f =
+		let save_expr e =
 			has_try := false;
-			Option.may save_vars f.cf_expr;
-			f.cf_expr_without_try <- if !has_try then None else f.cf_expr;
+			save_vars e;
+			{se_expr = e; se_has_try = !has_try; se_deprecation_sites = None}
+		in
+		let mk_field_restore f =
+			f.cf_saved_expr <- Option.map save_expr f.cf_expr;
 			save_field f,f.cf_overloads,List.map save_field f.cf_overloads
 		in
 		let restore (f,name,kind,expr,t,meta,params) =
