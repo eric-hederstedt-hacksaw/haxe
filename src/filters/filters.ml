@@ -845,8 +845,8 @@ let save_class_state ctx t =
 	match t with
 	| TClassDecl c ->
 		let vars = ref [] in
+		let add v = vars := (v, v.v_type) :: !vars in
 		let rec save_vars e =
-			let add v = vars := (v, v.v_type) :: !vars in
 			match e.eexpr with
 				| TFunction fn ->
 					List.iter (fun (v, _) -> add v) fn.tf_args;
@@ -857,22 +857,22 @@ let save_class_state ctx t =
 				| _ ->
 					iter save_vars e
 		in
+		let save_field f =
+			add_class_field_flag f CfPostProcessed;
+			f,f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params
+		in
 		let mk_field_restore f =
 			Option.may save_vars f.cf_expr;
-			let rec mk_overload_restore f =
-				add_class_field_flag f CfPostProcessed;
-				f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params
-			in
-			( f,mk_overload_restore f, List.map (fun f -> f,mk_overload_restore f) f.cf_overloads )
+			save_field f,f.cf_overloads,List.map save_field f.cf_overloads
 		in
-		let restore_field (f,res,overloads) =
-			let restore_field (f,(name,kind,expr,t,meta,params)) =
-				f.cf_name <- name; f.cf_kind <- kind; f.cf_expr <- expr; f.cf_type <- t; f.cf_meta <- meta; f.cf_params <- params;
-				f
-			in
-			let f = restore_field (f,res) in
-			f.cf_overloads <- List.map restore_field overloads;
+		let restore (f,name,kind,expr,t,meta,params) =
+			f.cf_name <- name; f.cf_kind <- kind; f.cf_expr <- expr; f.cf_type <- t; f.cf_meta <- meta; f.cf_params <- params;
 			f
+		in
+		let restore_field (field,overloads,saved) =
+			let f = restore field in
+			List.iter (fun field -> ignore (restore field)) saved;
+			f.cf_overloads <- overloads
 		in
 		let mk_pmap lst =
 			List.fold_left (fun pmap f -> PMap.add f.cf_name f pmap) PMap.empty lst
@@ -880,9 +880,13 @@ let save_class_state ctx t =
 
 		let meta = c.cl_meta and path = c.cl_path and ext = (has_class_flag c CExtern) in
 		let sup = c.cl_super and impl = c.cl_implements in
-		let csr = Option.map (mk_field_restore) c.cl_constructor in
-		let ofr = List.map (mk_field_restore) c.cl_ordered_fields in
-		let osr = List.map (mk_field_restore) c.cl_ordered_statics in
+		let ctor = c.cl_constructor and fields = c.cl_ordered_fields and statics = c.cl_ordered_statics in
+		let csr = Option.map mk_field_restore ctor in
+		let ofr = List.map mk_field_restore fields in
+		let osr = List.map mk_field_restore statics in
+		(* Rebuild from the ordered lists after restoring names, as before.
+		   Both the lists and their persistent indexes can be reused on later requests. *)
+		let field_map = lazy (mk_pmap fields) and static_map = lazy (mk_pmap statics) in
 		let init = c.cl_init in
 		Option.may save_vars init;
 		c.cl_restore <- (fun() ->
@@ -892,11 +896,14 @@ let save_class_state ctx t =
 			if ext then add_class_flag c CExtern else remove_class_flag c CExtern;
 			c.cl_path <- path;
 			c.cl_init <- init;
-			c.cl_ordered_fields <- List.map restore_field ofr;
-			c.cl_ordered_statics <- List.map restore_field osr;
-			c.cl_fields <- mk_pmap c.cl_ordered_fields;
-			c.cl_statics <- mk_pmap c.cl_ordered_statics;
-			c.cl_constructor <- Option.map restore_field csr;
+			List.iter restore_field ofr;
+			c.cl_ordered_fields <- fields;
+			List.iter restore_field osr;
+			c.cl_ordered_statics <- statics;
+			c.cl_fields <- Lazy.force field_map;
+			c.cl_statics <- Lazy.force static_map;
+			Option.may restore_field csr;
+			c.cl_constructor <- ctor;
 			c.cl_descendants <- [];
 			List.iter (fun (v, t) -> v.v_type <- t) !vars;
 		)

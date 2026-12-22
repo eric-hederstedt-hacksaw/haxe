@@ -600,6 +600,13 @@ let check_module sctx ctx m p =
 	let start_mark = sctx.compilation_step in
 	let unknown_state_modules = ref [] in
 	let rec check m =
+		(* Avoid setting up the checks again for each incoming dependency. *)
+		if m.m_extra.m_checked = start_mark then match m.m_extra.m_cache_state with
+			| MSGood | MSUnknown -> None
+			| MSBad reason -> Some reason
+		else
+			check_unmarked m
+	and check_unmarked m =
 		let check_module_path () =
 			let directories = get_changed_directories sctx ctx in
 			match m.m_extra.m_kind with
@@ -672,53 +679,38 @@ let check_module sctx ctx m p =
 			| Dirty reason ->
 				Some reason
 		in
-		(* If the module mark matches our compilation mark, we are done *)
-		if m.m_extra.m_checked = start_mark then begin match m.m_extra.m_cache_state with
-			| MSGood | MSUnknown ->
-				None
-			| MSBad reason ->
-				Some reason
-		end else begin
-			(* Otherwise, set to current compilation mark for recursion *)
-			m.m_extra.m_checked <- start_mark;
-			let dirty = match m.m_extra.m_cache_state with
-				| MSBad reason ->
-					(* If we are already dirty, stick to it. *)
-					Some reason
-				| MSUnknown	->
-					(* This should not happen because any MSUnknown module is supposed to have the current m_checked. *)
-					die "" __LOC__
-				| MSGood ->
-					(* Otherwise, run the checks *)
-					m.m_extra.m_cache_state <- MSUnknown;
-					check ()
-			in
-			let dirty = match dirty with
-				| Some (DependencyDirty _) when has_policy Retype ->
-					let result = Retyper.attempt_retyping ctx m p in
-					begin match result with
-					| None ->
-						ServerMessage.retyper_ok com "" m;
-						None
-					| Some reason ->
-						ServerMessage.retyper_fail com "" m reason;
-						dirty
-					end
-				| _ ->
+		(* Set the mark before checking dependencies to break cycles. *)
+		m.m_extra.m_checked <- start_mark;
+		let dirty = match m.m_extra.m_cache_state with
+			| MSBad reason -> Some reason
+			| MSUnknown ->
+				(* Any MSUnknown module should have the current m_checked. *)
+				die "" __LOC__
+			| MSGood ->
+				m.m_extra.m_cache_state <- MSUnknown;
+				check ()
+		in
+		let dirty = match dirty with
+			| Some (DependencyDirty _) when has_policy Retype ->
+				begin match Retyper.attempt_retyping ctx m p with
+				| None ->
+					ServerMessage.retyper_ok com "" m;
+					None
+				| Some reason ->
+					ServerMessage.retyper_fail com "" m reason;
 					dirty
-			in
-			(* Update the module now. It will use this dirty status for the remainder of this compilation. *)
-			begin match dirty with
-			| Some reason ->
-				(* Update the state if we're dirty. *)
-				m.m_extra.m_cache_state <- MSBad reason;
-			| None ->
-				(* We cannot update if we're clean because at this point it might just be an assumption.
-				   Instead We add the module to a list which is updated at the end of handling this subgraph. *)
-				unknown_state_modules := m :: !unknown_state_modules;
-			end;
-			dirty
-		end
+				end
+			| _ ->
+				dirty
+		in
+		begin match dirty with
+		| Some reason ->
+			m.m_extra.m_cache_state <- MSBad reason
+		| None ->
+			(* A clean result can still be provisional until the entire subgraph has been checked. *)
+			unknown_state_modules := m :: !unknown_state_modules
+		end;
+		dirty
 	in
 	let state = check m in
 	begin match state with
@@ -743,7 +735,7 @@ let check_module sctx ctx m p =
    context. *)
 let add_modules sctx ctx m p =
 	let com = ctx.Typecore.com in
-	let rec add_modules tabs m0 m =
+	let rec add_modules depth m0 m =
 		if m.m_extra.m_added < ctx.com.compilation_step then begin
 			(match m0.m_extra.m_kind, m.m_extra.m_kind with
 			| MCode, MMacro | MMacro, MCode ->
@@ -751,17 +743,17 @@ let add_modules sctx ctx m p =
 				PMap.iter (Hashtbl.replace com.resources) m.m_extra.m_binded_res;
 			| _ ->
 				m.m_extra.m_added <- ctx.com.compilation_step;
-				ServerMessage.reusing com tabs m;
+				ServerMessage.reusing com depth m;
 				List.iter (fun t ->
 					(t_infos t).mt_restore()
 				) m.m_types;
 				TypeloadModule.ModuleLevel.add_module ctx m p;
 				PMap.iter (Hashtbl.replace com.resources) m.m_extra.m_binded_res;
-				PMap.iter (fun _ m2 -> add_modules (tabs ^ "  ") m0 m2) m.m_extra.m_deps
+				PMap.iter (fun _ m2 -> add_modules (depth + 1) m0 m2) m.m_extra.m_deps
 			)
 		end
 	in
-	add_modules "" m m
+	add_modules 0 m m
 
 (* Looks up the module referred to by [mpath] in the cache. If it exists, a check is made to
    determine if it's still valid. If this function returns None, the module is re-typed. *)

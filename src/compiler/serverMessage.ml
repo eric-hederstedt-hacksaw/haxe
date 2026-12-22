@@ -84,8 +84,8 @@ let parsed com tabs (ffile,info) =
 let removed_directory com tabs dir =
 	if config.print_removed_directory then print_endline (Printf.sprintf "%sremoved directory %s" (sign_string com) dir)
 
-let reusing com tabs m =
-	if config.print_reusing then print_endline (Printf.sprintf "%s%sreusing %s" (sign_string com) tabs (s_type_path m.m_path))
+let reusing com depth m =
+	if config.print_reusing then print_endline (Printf.sprintf "%s%sreusing %s" (sign_string com) (String.make (2 * depth) ' ') (s_type_path m.m_path))
 
 let retyper_ok com tabs m =
 	if config.print_retyping then print_endline (Printf.sprintf "%s%sretyped %s" (sign_string com) tabs (s_type_path m.m_path))
