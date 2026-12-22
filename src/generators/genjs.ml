@@ -232,16 +232,19 @@ let restore_mapping ctx old =
 	| None -> ()
 	| Some smap -> smap.current_expr <- old
 
+let start_mapped_line smap =
+	Rbuffer.add_char smap.mappings ';';
+	smap.output_last_col <- 0;
+	smap.output_current_col <- 0;
+	smap.print_comma <- false;
+	match smap.current_expr with None -> () | Some pos -> encode_mapping smap pos
+
 let rec scan_newlines smap str from =
 	match String.index_from_opt str from '\n' with
 	| None ->
 		smap.output_current_col <- smap.output_current_col + (String.length str - from)
 	| Some i ->
-		Rbuffer.add_char smap.mappings ';';
-		smap.output_last_col <- 0;
-		smap.output_current_col <- 0;
-		smap.print_comma <- false;
-		(match smap.current_expr with None -> () | Some pos -> encode_mapping smap pos);
+		start_mapped_line smap;
 		scan_newlines smap str (i + 1)
 
 let handle_newlines ctx str =
@@ -263,8 +266,15 @@ let flush ctx =
 
 let spr ctx s =
 	ctx.separator <- false;
-	handle_newlines ctx s;
-	Rbuffer.add_string ctx.buf s
+	if String.length s = 1 && s.[0] <> '\n' then begin
+		Rbuffer.add_char ctx.buf s.[0];
+		match ctx.smap with
+		| None -> ()
+		| Some smap -> smap.output_current_col <- smap.output_current_col + 1
+	end else begin
+		handle_newlines ctx s;
+		Rbuffer.add_string ctx.buf s
+	end
 
 let print ctx =
 	ctx.separator <- false;
@@ -324,15 +334,28 @@ let write_mappings ctx smap =
 	output_string channel "}";
 	close_out channel
 
+(* Indentation contains only tabs. Emit it directly and account for the
+   new line once, without formatting and scanning a temporary string. *)
+let start_line ctx =
+	ctx.separator <- false;
+	Rbuffer.add_char ctx.buf '\n';
+	Rbuffer.add_string ctx.buf ctx.tabs;
+	match ctx.smap with
+	| None -> ()
+	| Some smap ->
+		start_mapped_line smap;
+		smap.output_current_col <- String.length ctx.tabs
+
 let newline ctx =
-	match Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) with
-	| '}' | '{' | ':' | ';' when not ctx.separator -> print ctx "\n%s" ctx.tabs
-	| _ -> print ctx ";\n%s" ctx.tabs
+	(match Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) with
+	| '}' | '{' | ':' | ';' when not ctx.separator -> ()
+	| _ -> Rbuffer.add_char ctx.buf ';');
+	start_line ctx
 
 let newprop ctx =
-	match Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) with
-	| '{' -> print ctx "\n%s" ctx.tabs
-	| _ -> print ctx "\n%s," ctx.tabs
+	let comma = Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) <> '{' in
+	start_line ctx;
+	if comma then spr ctx ","
 
 let semicolon ctx =
 	match Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) with
@@ -416,9 +439,9 @@ let is_dynamic_iterator ctx e =
 		false
 
 let gen_constant ctx p = function
-	| TInt i -> print ctx "%ld" i
+	| TInt i -> spr ctx (Int32.to_string i)
 	| TFloat s -> spr ctx s
-	| TString s -> print ctx "\"%s\"" (StringHelper.s_escape s)
+	| TString s -> spr ctx "\""; spr ctx (StringHelper.s_escape s); spr ctx "\""
 	| TBool b -> spr ctx (if b then "true" else "false")
 	| TNull -> spr ctx "null"
 	| TThis -> spr ctx (this ctx)
@@ -754,12 +777,12 @@ and gen_expr ctx e =
 		if not ctx.in_loop then unsupported e.epos;
 		spr ctx "continue"
 	| TBlock el ->
-		print ctx "{";
+		spr ctx "{";
 		let bend = open_block ctx in
 		List.iter (gen_block_element ctx) el;
 		bend();
 		newline ctx;
-		print ctx "}";
+		spr ctx "}";
 	| TFunction f ->
 		gen_function ctx f e.epos
 	| TCall (e,el) ->
