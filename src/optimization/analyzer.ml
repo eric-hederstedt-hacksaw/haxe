@@ -171,7 +171,7 @@ end
 module type DataFlowApi = sig
 	type t
 	val flag : BasicBlock.flag
-	val transfer : analyzer_context -> t array -> BasicBlock.t -> texpr -> t
+	val transfer : analyzer_context -> t array -> texpr -> t
 	val equals : t -> t -> bool                                   (* The equality function *)
 	val bottom : t                                                (* The bottom element of the lattice *)
 	val top : t                                                   (* The top element of the lattice *)
@@ -215,16 +215,17 @@ module DataFlow (M : DataFlowApi) = struct
 		let add_cfg_edge edge =
 			cfg_work_list := edge :: !cfg_work_list
 		in
-		let visit_phi bb v el =
+		let visit_phi bb el =
+			(* Evaluate active inputs in reverse incoming-edge order. *)
 			let el = List.fold_left2 (fun acc e edge ->
 				if has_edge_flag edge M.flag then e :: acc else acc
 			) [] el bb.bb_incoming in
-			let el = List.map (transfer bb) el in
 			match el with
-				| e1 :: el when List.for_all (M.equals e1) el ->
-					e1;
-				| _ ->
-					M.bottom;
+				| [] -> M.bottom
+				| e :: el ->
+					List.fold_left (fun acc e ->
+						if M.equals acc (transfer e) then acc else M.bottom
+					) (transfer e) el
 		in
 		let set_lattice_cell v e =
 			let i = var_index v in
@@ -236,10 +237,10 @@ module DataFlow (M : DataFlowApi) = struct
 		let visit_assignment bb v e =
 			match e.eexpr with
 			| TCall({eexpr = TConst (TString "phi")},el) ->
-				set_lattice_cell v (visit_phi bb v el)
+				set_lattice_cell v (visit_phi bb el)
 			| _ ->
 				if has_block_flag bb M.flag then
-					set_lattice_cell v (transfer bb e)
+					set_lattice_cell v (transfer e)
 		in
 		let visit_expression bb cond_branch e =
 			match e.eexpr with
@@ -247,7 +248,7 @@ module DataFlow (M : DataFlowApi) = struct
 				visit_assignment bb v e2;
 				false
 			| _ when M.conditional && cond_branch ->
-				let e1 = transfer bb e in
+				let e1 = transfer e in
 				let edges = if e1 == M.bottom || e1 == M.top then
 					bb.bb_outgoing
 				else begin
@@ -255,7 +256,7 @@ module DataFlow (M : DataFlowApi) = struct
 						| edge :: edges ->
 							begin match edge.cfg_kind with
 							| CFGCondBranch e ->
-								let e = transfer bb e in
+								let e = transfer e in
 								if M.equals e e1 then
 									loop (edge :: yes) maybe also edges
 								else
@@ -280,25 +281,21 @@ module DataFlow (M : DataFlowApi) = struct
 				false
 		in
 		let visit_expressions bb =
-			let b = DynArray.fold_left (fun b e ->
-				visit_expression bb false e || b
-			) false bb.bb_el in
-			let b = match bb.bb_terminator with
+			DynArray.iter (fun e -> ignore (visit_expression bb false e)) bb.bb_el;
+			match bb.bb_terminator with
 			| TermCondBranch e1 ->
-				visit_expression bb true e1 || b
+				visit_expression bb true e1
 			| TermReturnValue(e1,_)
 			| TermThrow(e1,_) ->
 				visit_expression bb false e1
 			| _ ->
-				b
-			in
-			if not b then List.iter add_cfg_edge bb.bb_outgoing
+				false
 		in
 		let visit_phis bb =
 			DynArray.iter (fun e ->
 				match e.eexpr with
 					| TBinop(OpAssign,{eexpr = TLocal v},{eexpr = TCall({eexpr = TConst (TString "phi")},el)}) ->
-						set_lattice_cell v (visit_phi bb v el)
+						set_lattice_cell v (visit_phi bb el)
 					| _ -> die "" __LOC__
 			) bb.bb_phi
 		in
@@ -310,14 +307,10 @@ module DataFlow (M : DataFlowApi) = struct
 					add_edge_flag edge M.flag;
 					visit_phis bb;
 					(* Every new incoming edge updates the phis. Only the first
-					   needs to schedule the block's other expressions. *)
+					   needs to schedule the block's other expressions and successors. *)
 					if not (has_block_flag bb M.flag) || bb == g.g_root then begin
 						add_block_flag bb M.flag;
-						visit_expressions bb
-					end;
-					begin match bb.bb_outgoing with
-						| [edge] -> add_cfg_edge edge
-						| _ -> ()
+						if not (visit_expressions bb) then List.iter add_cfg_edge bb.bb_outgoing
 					end
 				end;
 				loop();
@@ -329,7 +322,17 @@ module DataFlow (M : DataFlowApi) = struct
 			| [],[] ->
 				()
 		in
-		loop ();
+		if M.conditional || M.follow_ssa then
+			loop ()
+		else
+			(* Every reachable edge participates and transfer doesn't read other
+			   cells. Visit each SSA definition once, with all phi inputs ready. *)
+			iter_dom_tree g (fun bb ->
+				add_block_flag bb M.flag;
+				List.iter (fun edge -> add_edge_flag edge M.flag) bb.bb_incoming;
+				visit_phis bb;
+				ignore (visit_expressions bb)
+			);
 		M.commit ctx cells
 end
 
@@ -369,8 +372,8 @@ module ConstPropagation = DataFlow(struct
 		| ModuleType(mt1,_),ModuleType (mt2,_) -> mt1 == mt2
 		| _ -> false
 
-	let transfer ctx cells bb e =
-		let rec eval bb e =
+	let transfer ctx cells =
+		let rec eval e =
 			let wrap = function
 				| Const ct -> mk (TConst ct) t_dynamic null_pos
 				| Null t -> mk (TConst TNull) t e.epos
@@ -395,60 +398,60 @@ module ConstPropagation = DataFlow(struct
 				else
 					get_cell cells v
 			| TBinop(OpAssign,_,e2) ->
-				eval bb e2
+				eval e2
 			| TBinop(op,e1,e2) ->
-				let cl1 = eval bb e1 in
-				let cl2 = eval bb e2 in
+				let cl1 = eval e1 in
+				let cl2 = eval e2 in
 				let e1 = wrap cl1 in
 				let e2 = wrap cl2 in
 				let e = {e with eexpr = TBinop(op,e1,e2)} in
 				let e' = optimize_binop e op e1 e2 in
 				if e != e' then
-					eval bb e'
+					eval e'
 				else
 					unwrap e'
 			| TUnop(op,flag,e1) ->
-				let cl1 = eval bb e1 in
+				let cl1 = eval e1 in
 				let e1 = wrap cl1 in
 				let e = {e with eexpr = TUnop(op,flag,e1)} in
 				let e' = optimize_unop e op flag e1 in
 				if e != e' then
-					eval bb e'
+					eval e'
 				else
 					unwrap e'
 			| TField(_,FEnum(_,ef)) ->
 				EnumValue(ef.ef_index,[])
 			| TCall({eexpr = TField(_,FEnum(_,ef))},el) ->
-				let cll = List.map (fun e -> try eval bb e with Exit -> Bottom) el in
+				let cll = List.map (fun e -> try eval e with Exit -> Bottom) el in
 				EnumValue(ef.ef_index,cll)
 			| TEnumParameter(e1,_,i) ->
-				begin match eval bb e1 with
+				begin match eval e1 with
 					| EnumValue(_,el) -> (try List.nth el i with Failure _ -> raise Exit)
 					| _ -> raise Exit
 				end;
 			| TEnumIndex e1 ->
-				begin match eval bb e1 with
+				begin match eval e1 with
 					| EnumValue(i,_) -> Const (TInt (Int32.of_int i))
 					| _ -> raise Exit
 				end;
 			| TCall ({ eexpr = TField (_,FStatic({cl_path=[],"Type"} as c,({cf_name="enumIndex"} as cf)))},[e1]) when ctx.com.platform = Eval ->
-				begin match follow e1.etype,eval bb e1 with
+				begin match follow e1.etype,eval e1 with
 					| TEnum _,EnumValue(i,_) -> Const (TInt (Int32.of_int i))
 					| _,e1 ->
 						begin match Inline.api_inline2 ctx.com c cf.cf_name [wrap e1] e.epos with
 							| None -> raise Exit
-							| Some e -> eval bb e
+							| Some e -> eval e
 						end
 				end
 			| TCall ({ eexpr = TField (_,FStatic(c,cf))},el) ->
-				let el = List.map (eval bb) el in
+				let el = List.map eval el in
 				let el = List.map wrap el in
 				begin match Inline.api_inline2 ctx.com c cf.cf_name el e.epos with
 					| None -> raise Exit
-					| Some e -> eval bb e
+					| Some e -> eval e
 				end
 			| TParenthesis e1 | TMeta(_,e1) | TCast(e1,None) ->
-				eval bb e1
+				eval e1
 			| _ ->
 				let e1 = match ctx.com.platform,e.eexpr with
 					| Js,TArray(e1,{eexpr = TConst(TInt i)}) when Int32.to_int i = 1 && Define.defined ctx.com.defines Define.JsEnumsAsArrays -> e1
@@ -457,47 +460,33 @@ module ConstPropagation = DataFlow(struct
 					| Neko,TField(e1,FDynamic "index") -> e1
 					| _ -> raise Exit
 				in
-				begin match follow e1.etype,eval bb e1 with
+				begin match follow e1.etype,eval e1 with
 					| TEnum _,EnumValue(i,_) -> Const (TInt (Int32.of_int i))
 					| _ -> raise Exit
 				end
 		in
-		try
-			eval bb e
-		with Exit ->
-			Bottom
+		(fun e -> try eval e with Exit -> Bottom)
 
 	let commit ctx cells =
-		let inline e v = match get_cell cells v with
+		let inline fallback e v = match get_cell cells v with
 			| Top | Bottom | EnumValue _ | Null _ ->
-				raise Not_found
+				fallback e
 			| Const ct ->
 				let e' = Texpr.type_constant ctx.com.basic (tconst_to_const ct) e.epos in
-				if not (type_change_ok ctx.com e'.etype e.etype) then raise Not_found;
-				e'
+				if type_change_ok ctx.com e'.etype e.etype then e' else fallback e
 			| ModuleType(mt,t) ->
-				if not (type_change_ok ctx.com t e.etype) then raise Not_found;
-				mk (TTypeExpr mt) t e.epos
+				if type_change_ok ctx.com t e.etype then mk (TTypeExpr mt) t e.epos else fallback e
 		in
 		let is_special_var v = has_var_flag v VCaptured || ExtType.has_variable_semantics v.v_type in
 		let rec commit e = match e.eexpr with
 			| TLocal v when not (is_special_var v) ->
-				begin try
-					inline e v
-				with Not_found ->
-					e
-				end
+				inline (fun e -> e) e v
 			| TBinop((OpAssign | OpAssignOp _ as op),({eexpr = TLocal v} as e1),e2) ->
-				let e2 = try
-					if (has_side_effect e2) then raise Not_found;
-					inline e2 v
-				with Not_found ->
-					commit e2
-				in
-				{e with eexpr = TBinop(op,e1,e2)}
+				let e2' = if has_side_effect e2 then commit e2 else inline commit e2 v in
+				if e2' == e2 then e else {e with eexpr = TBinop(op,e1,e2')}
 			| TVar(v,Some e1) when not (has_side_effect e1) ->
-				let e1 = try inline e1 v with Not_found -> commit e1 in
-				{e with eexpr = TVar(v,Some e1)}
+				let e1' = inline commit e1 v in
+				if e1' == e1 then e else {e with eexpr = TVar(v,Some e1')}
 			| _ ->
 				Type.map_expr commit e
 		in
@@ -530,8 +519,7 @@ module CopyPropagation = DataFlow(struct
 		| This _ -> "this"
 
 	let conditional = false
-	(* Transfer only inspects the expression. Phi nodes are still revisited
-	   as each incoming control-flow edge is reached. *)
+	(* Transfer only inspects the expression. *)
 	let follow_ssa = false
 	let flag = FlagCopyPropagation
 
@@ -545,7 +533,7 @@ module CopyPropagation = DataFlow(struct
 		| This t1,This t2 -> t1 == t2
 		| _ -> false
 
-	let transfer ctx _cells bb e =
+	let transfer ctx _cells e =
 		let rec loop e = match e.eexpr with
 			| TLocal v when not (has_var_flag v VCaptured) ->
 				Local v
@@ -595,10 +583,11 @@ module CopyPropagation = DataFlow(struct
 			| _ ->
 				Type.map_expr (commit bb) e
 		in
-		Graph.iter_dom_tree ctx.graph (fun bb ->
-			dynarray_map (commit bb) bb.bb_el;
-			bb.bb_terminator <- terminator_map (commit bb) bb.bb_terminator;
-		);
+		if Array.exists (function Local _ | This _ -> true | _ -> false) cells then
+			Graph.iter_dom_tree ctx.graph (fun bb ->
+				dynarray_map (commit bb) bb.bb_el;
+				bb.bb_terminator <- terminator_map (commit bb) bb.bb_terminator;
+			)
 end)
 
 (*
