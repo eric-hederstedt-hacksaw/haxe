@@ -57,7 +57,7 @@ module Ssa = struct
 		add_phi_expr bb e
 
 	let insert_phi ctx =
-		DynArray.iteri (fun i vi ->
+		Table.iteri (fun i vi ->
 			let v = vi.vi_var in
 			if vi.vi_bb_declare == ctx.graph.g_unreachable then
 				()
@@ -212,7 +212,7 @@ module DataFlow (M : DataFlowApi) = struct
 	let apply ctx =
 		let g = ctx.graph in
 		(* SSA gives each variable a dense index in this graph. *)
-		let cells = Array.make (DynArray.length g.g_var_infos) M.top in
+		let cells = Array.make (Table.length g.g_var_infos) M.top in
 		let transfer = M.transfer ctx cells in
 		let ssa_work_list = ref [] in
 		let cfg_work_list = ref g.g_root.bb_outgoing in
@@ -247,7 +247,7 @@ module DataFlow (M : DataFlowApi) = struct
 			let e' = cells.(i) in
 			cells.(i) <- e;
 			if M.follow_ssa && not (M.equals e e') then
-				let vi = DynArray.get g.g_var_infos i in
+				let vi = Table.get g.g_var_infos i in
 				ssa_work_list := List.rev_append vi.vi_ssa_edges !ssa_work_list
 		in
 		let visit_assignment bb v e =
@@ -815,7 +815,7 @@ module Debug = struct
 		Graph.iter_edges g (fun edge ->
 			Printf.fprintf ch "n%i:out -> n%i:in[label=\"%s\"];\n" edge.cfg_from.bb_id edge.cfg_to.bb_id (BasicBlock.s_cfg_edge_kind edge.cfg_kind)
 		);
-		DynArray.iter (fun vi ->
+		Table.iter (fun vi ->
 			begin try
 				let (bb,luk) = match vi.vi_value with None -> raise Not_found | Some i -> i in
 				let n1 = Printf.sprintf "n%i:%s" bb.bb_id (expr_name luk) in
@@ -887,7 +887,7 @@ module Debug = struct
 			nodes := PMap.add n true !nodes;
 			n
 		in
-		DynArray.iter (fun vi ->
+		Table.iter (fun vi ->
 			begin try
 				let (bb,luk) = match vi.vi_value with None -> raise Not_found | Some i -> i in
 				let n1 = node_name2 bb luk in
@@ -976,7 +976,7 @@ module Run = struct
 	let back_again actx is_real_function =
 		let e = time_pass actx ["<-";"to-texpr"] AnalyzerTexprTransformer.to_texpr actx in
 		if actx.com.debug then add_debug_expr actx "after to-texpr" e;
-		DynArray.iter (fun vi ->
+		Table.iter (fun vi ->
 			vi.vi_var.v_extra <- vi.vi_extra;
 		) actx.graph.g_var_infos;
 		let e = if actx.config.fusion then time_pass actx ["<-";"fusion"] (Fusion.apply actx) e else e in

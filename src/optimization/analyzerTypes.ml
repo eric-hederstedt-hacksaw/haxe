@@ -256,6 +256,49 @@ end
 module Graph = struct
 	open BasicBlock
 
+	(* A single large array of variables or dominators can promote the
+	   entire temporary graph. Grow these dense tables in small chunks. *)
+	module Table = struct
+		type 'a t = {
+			mutable chunks : 'a array array;
+			mutable length : int;
+		}
+
+		let shift = 5
+		let chunk_size = 1 lsl shift
+		let create () = {chunks = [||]; length = 0}
+		let length t = t.length
+
+		let add_chunk t index v =
+			let chunk = Array.make chunk_size v in
+			if index = Array.length t.chunks then begin
+				let chunks = Array.make (max 1 (index * 2)) chunk in
+				Array.blit t.chunks 0 chunks 0 index;
+				t.chunks <- chunks
+			end else
+				t.chunks.(index) <- chunk
+
+		let add t v =
+			let i = t.length in
+			let offset = i land (chunk_size - 1) in
+			if offset = 0 then
+				add_chunk t (i lsr shift) v
+			else
+				t.chunks.(i lsr shift).(offset) <- v;
+			t.length <- i + 1
+
+		let[@inline] get t i =
+			if i < 0 || i >= t.length then raise (DynArray.Invalid_arg (i,"get","index"));
+			t.chunks.(i lsr shift).(i land (chunk_size - 1))
+
+		let iteri f t =
+			for i = 0 to t.length - 1 do
+				f i (get t i)
+			done
+
+		let iter f t = iteri (fun _ x -> f x) t
+	end
+
 	type tfunc_info = BasicBlock.t * Type.t * pos * tfunc
 	type texpr_lookup = BasicBlock.t * texpr_lookup_target
 	type var_write = BasicBlock.t list
@@ -278,7 +321,7 @@ module Graph = struct
 		mutable g_unreachable : BasicBlock.t;      (* The unique unreachable block *)
 		mutable g_functions : tfunc_info itbl;     (* A map of functions, indexed by their block IDs *)
 		mutable g_nodes : BasicBlock.t list;       (* A list of all blocks *)
-		g_var_infos : var_info DynArray.t;         (* A map of variable information *)
+		g_var_infos : var_info Table.t;            (* A map of variable information *)
 		mutable g_loops : BasicBlock.t IntMap.t;   (* A map containing loop information *)
 	}
 
@@ -302,8 +345,8 @@ module Graph = struct
 			vi_ssa_edges = [];
 			vi_reaching_def = None;
 		} in
-		DynArray.add g.g_var_infos vi;
-		let i = DynArray.length g.g_var_infos - 1 in
+		Table.add g.g_var_infos vi;
+		let i = Table.length g.g_var_infos - 1 in
 		v.v_extra <- if i < Array.length index_markers then index_markers.(i) else index_marker i;
 		vi
 
@@ -312,7 +355,7 @@ module Graph = struct
 		| _ -> raise Not_found
 
 	let get_var_info g v = match var_index v with
-		| i -> DynArray.get g.g_var_infos i
+		| i -> Table.get g.g_var_infos i
 		| exception Not_found ->
 			print_endline "Unbound variable, please report this";
 			print_endline (Printer.s_tvar v);
@@ -382,7 +425,7 @@ module Graph = struct
 			g_unreachable = bb_unreachable;
 			g_functions = Hashtbl.create 0;
 			g_nodes = [bb_root];
-			g_var_infos = DynArray.make 8;
+			g_var_infos = Table.create ();
 			g_loops = IntMap.empty;
 		}
 
@@ -417,11 +460,11 @@ module Graph = struct
 	(* Infers the immediate dominators for all reachable blocks. This function can be run multiple times
 	   in case an update is necessary. *)
 	let infer_immediate_dominators g =
-		let nodes = DynArray.make 8 in
-		let get_info bb = DynArray.get nodes bb.bb_dfs in
+		let nodes = Table.create () in
+		let get_info bb = Table.get nodes bb.bb_dfs in
 		let rec loop bb_parent bb =
 			bb.bb_dominated <- [];
-			bb.bb_dfs <- DynArray.length nodes;
+			bb.bb_dfs <- Table.length nodes;
 			let rec bbi = {
 				bb = bb;
 				parent = bbi;
@@ -434,7 +477,7 @@ module Graph = struct
 			(* Keep the original label separate: it retains its DFS number even
 			   when the working record's semi changes. *)
 			let bbi = if bb == bb_parent then bbi else {bbi with parent = get_info bb_parent} in
-			DynArray.add nodes bbi;
+			Table.add nodes bbi;
 			List.iter (fun edge ->
 				let bb_to = edge.cfg_to in
 				if bb_to.bb_dfs = -1 then
@@ -454,13 +497,13 @@ module Graph = struct
 			) (path [] v);
 			v.label
 		in
-		for i = DynArray.length nodes - 1 downto 1 do
-			let w = DynArray.get nodes i in
+		for i = Table.length nodes - 1 downto 1 do
+			let w = Table.get nodes i in
 			let semi = List.fold_left (fun acc edge ->
 				min acc (eval (get_info edge.cfg_from)).semi) w.semi w.bb.bb_incoming
 			in
 			w.semi <- semi;
-			let bbi = DynArray.get nodes semi in
+			let bbi = Table.get nodes semi in
 			bbi.bucket <- w :: bbi.bucket;
 			let parent = w.parent in
 			w.ancestor <- parent;
@@ -470,11 +513,11 @@ module Graph = struct
 			) parent.bucket;
 			parent.bucket <- []
 		done;
-		for i = 1 to DynArray.length nodes - 1 do
-			let w = DynArray.get nodes i in
-			if w.idom != (DynArray.get nodes w.semi) then w.idom <- w.idom.idom
+		for i = 1 to Table.length nodes - 1 do
+			let w = Table.get nodes i in
+			if w.idom != (Table.get nodes w.semi) then w.idom <- w.idom.idom
 		done;
-		DynArray.iter (fun bbi ->
+		Table.iter (fun bbi ->
 			bbi.bb.bb_dfs <- -1;
 			if bbi.idom != bbi then begin
 				let bb = bbi.bb in
