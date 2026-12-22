@@ -236,25 +236,16 @@ module ExtType = struct
 		| ReferenceSemantics -> "reference"
 		| ValueSemantics -> "value"
 
-	let has_semantics t sem =
-		let name = semantics_name sem in
-		let check meta =
-			has_meta_option meta Meta.Semantics name
-		in
-		let rec loop t = match t with
-			| TInst(c,_) -> check c.cl_meta
-			| TEnum(en,_) -> check en.e_meta
-			| TType(t,tl) -> check t.t_meta || (loop (apply_typedef t tl))
-			| TAbstract(a,_) -> check a.a_meta
-			| TLazy f -> loop (lazy_type f)
-			| TMono r ->
-				(match r.tm_type with
-				| Some t -> loop t
-				| _ -> false)
-			| _ ->
-				false
-		in
-		loop t
+	let has_semantics_meta sem meta = has_meta_option meta Meta.Semantics (semantics_name sem)
+
+	let rec has_semantics t sem = match t with
+		| TInst(c,_) -> has_semantics_meta sem c.cl_meta
+		| TEnum(en,_) -> has_semantics_meta sem en.e_meta
+		| TType(t,tl) -> has_semantics_meta sem t.t_meta || has_semantics (apply_typedef t tl) sem
+		| TAbstract(a,_) -> has_semantics_meta sem a.a_meta
+		| TLazy f -> has_semantics (lazy_type f) sem
+		| TMono {tm_type = Some t} -> has_semantics t sem
+		| _ -> false
 
 	let has_variable_semantics t = has_semantics t VariableSemantics
 	let has_reference_semantics t = has_semantics t ReferenceSemantics

@@ -1219,23 +1219,13 @@ module Expr = struct
 		loop e
 end
 
-let has_meta_option metas meta s =
-	let rec loop ml = match ml with
-		| (meta',el,_) :: ml when meta = meta' ->
-			if List.exists (fun (e,p) ->
-				match e with
-					| EConst(Ident s2) when s = s2 -> true
-					| _ -> false
-			) el then
-				true
-			else
-				loop ml
-		| _ :: ml ->
-			loop ml
-		| [] ->
-			false
-	in
-	loop metas
+let rec has_meta_option metas meta s = match metas with
+	| [] -> false
+	| (meta',el,_) :: rest ->
+		(Meta.meta_eq meta meta' && List.exists (function
+			| EConst (Ident s2),_ -> s = s2
+			| _ -> false
+		) el) || has_meta_option rest meta s
 
 let get_meta_options metas meta =
 	let rec loop ml = match ml with
