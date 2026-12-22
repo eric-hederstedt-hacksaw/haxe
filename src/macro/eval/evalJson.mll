@@ -90,7 +90,11 @@ and finish = parse
 
 {
 let parse s =
-	let lexbuf = Lexing.from_string ~with_positions:false s in
+	(* This lexbuf never escapes or refills, so it can read the original
+	   string without copying the entire input into another buffer. *)
+	let lexbuf = Lexing.from_string ~with_positions:false "" in
+	lexbuf.Lexing.lex_buffer <- Bytes.unsafe_of_string s;
+	lexbuf.Lexing.lex_buffer_len <- String.length s;
 	let json = value lexbuf in
 	finish lexbuf;
 	json

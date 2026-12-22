@@ -1,1 +1,5 @@
-(ocamllex evalJson)
+; Compile the JSON lexer states to native code instead of interpreting the tables.
+(rule
+	(targets evalJson.ml)
+	(deps evalJson.mll)
+	(action (run %{bin:ocamllex} -ml -q -o %{targets} %{deps})))
