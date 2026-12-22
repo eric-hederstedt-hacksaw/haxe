@@ -1114,20 +1114,21 @@ module Purity = struct
 
 	let node_lut = Hashtbl.create 0
 
-	let get_field_id c cf = Printf.sprintf "%s.%s" (s_type_path c.cl_path) cf.cf_name
-
-	let get_node c cf =
-		try
-			Hashtbl.find node_lut (get_field_id c cf)
-		with Not_found ->
+	let get_node_by_id c cf id =
+		match Hashtbl.find_opt node_lut id with
+		| Some node -> node
+		| None ->
 			let node = {
 				pn_class = c;
 				pn_field = cf;
 				pn_purity = PurityState.get_purity c cf;
 				pn_dependents = []
 			} in
-			Hashtbl.replace node_lut (get_field_id c cf) node;
+			Hashtbl.add node_lut id node;
 			node
+
+	let get_node c cf =
+		get_node_by_id c cf (s_type_path c.cl_path ^ "." ^ cf.cf_name)
 
 	let rec taint node = match node.pn_purity with
 		| Impure -> ()
@@ -1152,8 +1153,8 @@ module Purity = struct
 		taint node;
 		raise Exit
 
-	let apply_to_field com is_ctor is_static c cf =
-		let node = get_node c cf in
+	let apply_to_field prefix is_ctor is_static c cf =
+		let node = get_node_by_id c cf (prefix ^ cf.cf_name) in
 		let check_field c cf =
 			let node' = get_node c cf in
 			match node'.pn_purity with
@@ -1228,17 +1229,18 @@ module Purity = struct
 					with Exit ->
 						()
 
-	let apply_to_class com c =
-		List.iter (apply_to_field com false false c) c.cl_ordered_fields;
-		List.iter (apply_to_field com false true c) c.cl_ordered_statics;
-		(match c.cl_constructor with Some cf -> apply_to_field com true false c cf | None -> ())
+	let apply_to_class c =
+		let prefix = s_type_path c.cl_path ^ "." in
+		List.iter (apply_to_field prefix false false c) c.cl_ordered_fields;
+		List.iter (apply_to_field prefix false true c) c.cl_ordered_statics;
+		(match c.cl_constructor with Some cf -> apply_to_field prefix true false c cf | None -> ())
 
 	let infer com =
 		Hashtbl.clear node_lut;
 		List.iter (fun mt -> match mt with
 			| TClassDecl c ->
 				begin try
-					apply_to_class com c
+					apply_to_class c
 				with Purity_conflict(impure,p) ->
 					com.error "Impure field overrides/implements field which was explicitly marked as @:pure" impure.pn_field.cf_pos;
 					Error.typing_error ~depth:1 (Error.compl_msg "Pure field is here") p;
@@ -1247,7 +1249,7 @@ module Purity = struct
 		) com.types;
 		Hashtbl.iter (fun _ node ->
 			match node.pn_purity with
-			| Pure | MaybePure when not (List.exists (fun (m,_,_) -> m = Meta.Pure) node.pn_field.cf_meta) ->
+			| Pure | MaybePure when not (Meta.has Meta.Pure node.pn_field.cf_meta) ->
 				node.pn_field.cf_meta <- (Meta.Pure,[EConst(Ident "inferredPure"),node.pn_field.cf_pos],node.pn_field.cf_pos) :: node.pn_field.cf_meta
 			| _ -> ()
 		) node_lut;

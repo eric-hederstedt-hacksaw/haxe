@@ -10,7 +10,7 @@ type rename_init = {
 	mutable ri_no_shadowing : bool;
 	mutable ri_no_catch_var_shadowing : bool;
 	mutable ri_switch_cases_no_blocks : bool;
-	mutable ri_reserved : bool StringMap.t;
+	ri_reserved : (string,unit) Hashtbl.t;
 	mutable ri_reserve_current_top_level_symbol : bool;
 }
 
@@ -20,7 +20,7 @@ type rename_init = {
 	No local variable will be allowed to have such name.
 *)
 let reserve_init ri name =
-	ri.ri_reserved <- StringMap.add name true ri.ri_reserved
+	Hashtbl.replace ri.ri_reserved name ()
 
 (**
 	Make all module-level names reserved.
@@ -52,7 +52,7 @@ let reserve_all_types ri com path_to_name =
 let init com =
 	let ri = {
 		ri_scope = com.config.pf_scoping.vs_scope;
-		ri_reserved = StringMap.empty;
+		ri_reserved = Hashtbl.create 0;
 		ri_hoisting = false;
 		ri_no_shadowing = false;
 		ri_no_catch_var_shadowing = false;
@@ -112,6 +112,7 @@ type rename_context = {
 	rc_no_catch_var_shadowing : bool;
 	rc_switch_cases_no_blocks : bool;
 	rc_scope : var_scope;
+	rc_global_reserved : (string,unit) Hashtbl.t;
 	mutable rc_reserved : bool StringMap.t;
 }
 
@@ -179,10 +180,12 @@ let rec use_var rc scope v =
 			| None -> raise (Failure "Failed to locate variable declaration")
 			)
 		| (d, _) :: _ when d == v -> ()
-		| (d, overlaps) :: rest ->
-			if not (IntMap.mem v.v_id !overlaps) then
+		| (_, overlaps) :: rest ->
+			(* A previous use already covered all earlier declarations. *)
+			if not (IntMap.mem v.v_id !overlaps) then begin
 				overlaps := IntMap.add v.v_id v !overlaps;
-			loop rest
+				loop rest
+			end
 	in
 	loop scope.own_vars;
 	if scope.loop_count > 0 && not (IntMap.mem v.v_id !(scope.loop_vars)) then
@@ -200,18 +203,13 @@ let collect_loop scope fn =
 (**
 	Collect all the variables declared and used in `e` expression.
 *)
-let rec collect_vars ?(in_block=false) rc scope e =
-	let collect_vars =
-		match e.eexpr with
-		| TBlock _ | TFunction _ -> collect_vars ~in_block:true rc
-		| _ -> collect_vars ~in_block:false rc
-	in
+let rec collect_vars rc scope e =
 	match e.eexpr with
 	| TVar (v, e_opt) when rc.rc_hoisting || (match e_opt with Some { eexpr = TFunction _ } -> true | _ -> false) ->
 		declare_var rc scope v;
-		Option.may (collect_vars scope) e_opt
+		Option.may (collect_vars rc scope) e_opt
 	| TVar (v, e_opt) ->
-		Option.may (collect_vars scope) e_opt;
+		Option.may (collect_vars rc scope) e_opt;
 		declare_var rc scope v
 	| TLocal v ->
 		use_var rc scope v
@@ -219,12 +217,9 @@ let rec collect_vars ?(in_block=false) rc scope e =
 		let scope = create_scope (Some scope) in
 		List.iter (fun (v,_) -> declare_var rc scope v) fn.tf_args;
 		List.iter (fun (v,_) -> use_var rc scope v) fn.tf_args;
-		(match fn.tf_expr.eexpr with
-		| TBlock exprs -> List.iter (collect_vars scope) exprs
-		| _ -> collect_vars scope fn.tf_expr
-		)
+		collect_ignore_block rc scope fn.tf_expr
 	| TTry (try_expr, catches) ->
-		collect_vars scope try_expr;
+		collect_vars rc scope try_expr;
 		List.iter (fun (v, catch_expr) ->
 			let v_expr = mk (TVar (v,None)) t_dynamic v.v_pos in
 			let e =
@@ -232,26 +227,26 @@ let rec collect_vars ?(in_block=false) rc scope e =
 				| TBlock exprs -> { catch_expr with eexpr = TBlock (v_expr :: exprs) }
 				| _ -> { catch_expr with eexpr = TBlock [v_expr; catch_expr] }
 			in
-			collect_vars scope e;
+			collect_vars rc scope e;
 			if rc.rc_no_catch_var_shadowing then use_var rc scope v;
 		) catches
 	| TSwitch (target, cases, default_opt) when rc.rc_switch_cases_no_blocks ->
-		collect_vars scope target;
+		collect_vars rc scope target;
 		List.iter (fun (el,e) ->
-			List.iter (collect_vars scope) el;
-			collect_ignore_block ~in_block:true rc scope e
+			List.iter (collect_vars rc scope) el;
+			collect_ignore_block rc scope e
 		) cases;
-		Option.may (collect_ignore_block ~in_block:true rc scope) default_opt
-	| TBlock exprs when rc.rc_scope = BlockScope && not in_block ->
-		let scope = create_scope (Some scope) in
-		List.iter (collect_vars scope) exprs
+		Option.may (collect_ignore_block rc scope) default_opt
+	| TBlock exprs ->
+		let scope = if rc.rc_scope = BlockScope then create_scope (Some scope) else scope in
+		List.iter (collect_ignore_block rc scope) exprs
 	| TWhile (condition, body, flag) ->
 		collect_loop scope (fun() ->
 			if flag = NormalWhile then
-				collect_vars scope condition;
-			collect_vars scope body;
+				collect_vars rc scope condition;
+			collect_vars rc scope body;
 			if flag = DoWhile then
-				collect_vars scope condition;
+				collect_vars rc scope condition;
 		)
 	(*
 		This only happens for `cross` target, because for real targets all loops are converted to `while` at this point
@@ -261,18 +256,19 @@ let rec collect_vars ?(in_block=false) rc scope e =
 		collect_loop scope (fun() ->
 			if rc.rc_hoisting then
 				declare_var rc scope v;
-			collect_vars scope iterator;
+			collect_vars rc scope iterator;
 			if not rc.rc_hoisting then
 				declare_var rc scope v;
-			collect_vars scope body
+			collect_vars rc scope body
 		)
 	| _ ->
-		iter (collect_vars scope) e
+		iter (collect_vars rc scope) e
 
-and collect_ignore_block ?(in_block=false) rc scope e =
+(* Blocks directly nested in a block share its scope. *)
+and collect_ignore_block rc scope e =
 	match e.eexpr with
-	| TBlock el -> List.iter (collect_vars ~in_block rc scope) el
-	| _ -> collect_vars ~in_block rc scope e
+	| TBlock el -> List.iter (collect_ignore_block rc scope) el
+	| _ -> collect_vars rc scope e
 
 let trailing_numbers = Str.regexp "[0-9]+$"
 
@@ -293,7 +289,8 @@ let maybe_rename_var rc reserved (v,overlaps) =
 	let count = ref 0 in
 	let same_name _ o = !name = o.v_name in
 	while (
-		StringMap.mem !name !reserved
+		Hashtbl.mem rc.rc_global_reserved !name
+		|| StringMap.mem !name !reserved
 		|| IntMap.exists same_name !overlaps
 	) do
 		incr count;
@@ -323,7 +320,8 @@ let run cl_path ri e =
 			rc_no_shadowing = ri.ri_no_shadowing;
 			rc_no_catch_var_shadowing = ri.ri_no_catch_var_shadowing;
 			rc_switch_cases_no_blocks = ri.ri_switch_cases_no_blocks;
-			rc_reserved = ri.ri_reserved;
+			rc_global_reserved = ri.ri_reserved;
+			rc_reserved = StringMap.empty;
 		} in
 		if ri.ri_reserve_current_top_level_symbol then begin
 			match cl_path with

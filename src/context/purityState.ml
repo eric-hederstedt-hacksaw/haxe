@@ -21,23 +21,18 @@ type t =
 	| InferredPure
 	| ExpectPure of pos
 
-let get_purity_from_meta meta =
-	try
-		begin match Meta.get Meta.Pure meta with
-		| (_,[EConst(Ident s),p],_) ->
-			begin match s with
-			| "true" | "inferredPure" -> Pure
-			| "false" -> Impure
-			| "expect" -> ExpectPure p
-			| _ -> typing_error ("Unsupported purity value " ^ s ^ ", expected true or false") p
-			end
-		| (_,[],_) ->
-			Pure
-		| (_,_,p) ->
-			typing_error "Unsupported purity value" p
+let rec get_purity_from_meta = function
+	| [] -> MaybePure
+	| (Meta.Pure,[EConst(Ident s),p],_) :: _ ->
+		begin match s with
+		| "true" | "inferredPure" -> Pure
+		| "false" -> Impure
+		| "expect" -> ExpectPure p
+		| _ -> typing_error ("Unsupported purity value " ^ s ^ ", expected true or false") p
 		end
-	with Not_found ->
-		MaybePure
+	| (Meta.Pure,[],_) :: _ -> Pure
+	| (Meta.Pure,_,p) :: _ -> typing_error "Unsupported purity value" p
+	| _ :: rest -> get_purity_from_meta rest
 
 let get_purity c cf = match get_purity_from_meta cf.cf_meta with
 	| Pure | InferredPure -> Pure
