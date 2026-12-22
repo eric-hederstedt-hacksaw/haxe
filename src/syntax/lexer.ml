@@ -134,6 +134,7 @@ type lexer_file = {
 	mutable llines : int array; (* Interleaved character offsets and logical line numbers *)
 	mutable lcount : int;
 	mutable lcached : int;
+	mutable lsorted : bool;
 	mutable llast : int;
 	mutable llastindex : int;
 }
@@ -146,6 +147,7 @@ let make_file file =
 		llines = [|0;1|];
 		lcount = 1;
 		lcached = 1;
+		lsorted = true;
 		llast = max_int;
 		llastindex = 0;
 	}
@@ -158,6 +160,7 @@ let copy_file source dest =
 	dest.llines <- source.llines;
 	dest.lcount <- source.lcount;
 	dest.lcached <- source.lcached;
+	dest.lsorted <- source.lsorted;
 	dest.llast <- source.llast;
 	dest.llastindex <- source.llastindex
 
@@ -270,6 +273,7 @@ let add_line f offset =
 		Array.blit f.llines 0 lines 0 i;
 		f.llines <- lines
 	end;
+	if offset < f.llines.(i - 2) then f.lsorted <- false;
 	f.lline <- f.lline + 1;
 	f.llines.(i) <- offset;
 	f.llines.(i+1) <- f.lline;
@@ -277,6 +281,19 @@ let add_line f offset =
 
 let newline lexbuf =
 	add_line !cur (lexeme_end lexbuf)
+
+let rec search_line (lines : int array) p lo hi =
+	let mid = (lo + hi) lsr 1 in
+	if mid = lo then lo
+	else if Array.unsafe_get lines (2 * mid) > p then search_line lines p lo mid
+	else search_line lines p mid hi
+
+(* Source maps usually move forward a few lines at a time. Bound the
+   sequential search so large jumps still take logarithmic time. *)
+let rec advance_line lines p i count limit =
+	if i + 1 = count || Array.unsafe_get lines (2 * i + 2) > p then i
+	else if i = limit then search_line lines p (i + 1) count
+	else advance_line lines p (i + 1) count limit
 
 let find_line p f =
 	(* A #line directive can change the logical line independently of the
@@ -287,26 +304,25 @@ let find_line p f =
 		f.llast <- max_int;
 		f.llastindex <- 0;
 	end;
-	let lines = f.llines in
-	let rec loop min max =
-		let med = (min + max) lsr 1 in
-		let lp = Array.unsafe_get lines (2 * med) in
-		if med = min then begin
+	let lines = f.llines and i = f.llastindex and count = f.lcached in
+	let offset = Array.unsafe_get lines (2 * i) in
+	let next = if i + 1 = count then max_int else Array.unsafe_get lines (2 * i + 2) in
+	let index =
+		if p >= f.llast && p >= offset && p < next then
+			i
+		else begin
+			(* A nested parse may append offsets before the previous line. *)
+			let index = if f.lsorted && p >= offset then
+				advance_line lines p i count (i + 8)
+			else
+				search_line lines p 0 count
+			in
 			f.llast <- p;
-			f.llastindex <- med;
-			Array.unsafe_get lines (2 * med + 1), p - lp
-		end else if lp > p then
-			loop min med
-		else
-			loop med max
+			f.llastindex <- index;
+			index
+		end
 	in
-	if p >= f.llast then begin
-		let i = 2 * f.llastindex in
-		let lp = Array.unsafe_get lines i in
-		let lp2 = if f.llastindex = f.lcached - 1 then max_int else Array.unsafe_get lines (i + 2) in
-		if p >= lp && p < lp2 then Array.unsafe_get lines (i + 1), p - lp else loop 0 f.lcached
-	end else
-		loop 0 f.lcached
+	Array.unsafe_get lines (2 * index + 1), p - Array.unsafe_get lines (2 * index)
 
 (* resolve a position within a non-haxe file by counting newlines *)
 let resolve_pos file =
