@@ -227,7 +227,7 @@ let parse entry ctx code file =
 	let mstack = ref [] in
 	last_doc := None;
 	in_macro := Define.defined ctx Define.Macro;
-	Lexer.skip_header code;
+	if Sedlexing.lexeme_end code = 0 then Lexer.skip_header code;
 
 	let sharp_error s p =
 		let line = StringError.string_error ("#" ^ s) ["#if";"#elseif";"#else";"#end";"#error";"#line"] "Unknown token" in
@@ -393,7 +393,7 @@ let parse entry ctx code file =
 			restore();
 			raise e
 
-let parse_string entry com s p error inlined =
+let parse_string ?(offset=0) entry com s p error inlined =
 	let old = Lexer.save() in
 	let old_file = (try Some (Hashtbl.find Lexer.all_files p.pfile) with Not_found -> None) in
 	let restore_file_data =
@@ -428,7 +428,10 @@ let parse_string entry com s p error inlined =
 		in_display_file := false;
 	end;
 	let result = try
-		parse entry com (Sedlexing.Utf8.from_string s) p.pfile
+		let code = Sedlexing.Utf8.from_string s in
+		(* Start at the expression's position instead of lexing a prefix of spaces. *)
+		if offset > 0 then Sedlexing.set_position code {Lexing.pos_fname = ""; pos_lnum = 1; pos_bol = 0; pos_cnum = offset};
+		parse entry com code p.pfile
 	with Error (e,pe) ->
 		restore();
 		error (error_msg e) (if inlined then pe else p)
@@ -440,8 +443,7 @@ let parse_string entry com s p error inlined =
 	result
 
 let parse_expr_string com s p error inl =
-	let s = if p.pmin > 0 then (String.make p.pmin ' ') ^ s else s in
-	let result = parse_string expr com s p error inl in
+	let result = parse_string ~offset:p.pmin expr com s p error inl in
 	if inl then
 		result
 	else begin
