@@ -260,7 +260,7 @@ module Graph = struct
 		mutable vi_writes : var_write;            (* A list of blocks that assign to this variable *)
 		mutable vi_value : texpr_lookup option;   (* The value of this variable, if known *)
 		mutable vi_ssa_edges : texpr_lookup list; (* The expressions this variable influences *)
-		mutable vi_reaching_def : tvar option;    (* The current reaching definition variable of this variable *)
+		mutable vi_reaching_def : var_info option; (* The current reaching definition *)
 	}
 
 	type t = {
@@ -275,6 +275,13 @@ module Graph = struct
 
 	(* variables *)
 
+	(* These temporary markers contain only the index, never graph or variable
+	   data. Most methods fit in the same small range of indices. *)
+	let index_marker i =
+		Some (var_extra [] (Some (mk (TConst (TInt (Int32.of_int i))) t_dynamic null_pos)))
+
+	let index_markers = Array.init 256 index_marker
+
 	let create_var_info g bb v =
 		let vi = {
 			vi_var = v;
@@ -288,7 +295,7 @@ module Graph = struct
 		} in
 		DynArray.add g.g_var_infos vi;
 		let i = DynArray.length g.g_var_infos - 1 in
-		v.v_extra <- Some(var_extra [] (Some (mk (TConst (TInt (Int32.of_int i))) t_dynamic null_pos)));
+		v.v_extra <- if i < Array.length index_markers then index_markers.(i) else index_marker i;
 		vi
 
 	let var_index v = match v.v_extra with
@@ -302,13 +309,9 @@ module Graph = struct
 			print_endline (Printer.s_tvar v);
 			create_var_info g g.g_unreachable v
 
-	let declare_var g v bb =
-		ignore(create_var_info g bb v)
-
-	let add_var_def g bb v =
+	let add_var_def bb vi =
 		if bb.bb_id > 0 then begin
-			bb.bb_var_writes <- v :: bb.bb_var_writes;
-			let vi = get_var_info g v in
+			bb.bb_var_writes <- vi.vi_var :: bb.bb_var_writes;
 			vi.vi_writes <- bb :: vi.vi_writes;
 		end
 
@@ -324,9 +327,6 @@ module Graph = struct
 		match (get_texpr bb luk).eexpr with
 		| TVar(_,Some e) | TBinop(OpAssign,_,e) -> e
 		| _ -> die "" __LOC__
-
-	let add_var_origin g v v_origin =
-		(get_var_info g v).vi_origin <- v_origin
 
 	let get_var_origin g v =
 		(get_var_info g v).vi_origin
@@ -506,22 +506,20 @@ module Graph = struct
 		iter_dom_tree g (fun bb ->
 			begin match bb.bb_kind with
 				| BKCatch v ->
-					declare_var g v bb;
-					add_var_def g bb v
+					add_var_def bb (create_var_info g bb v)
 				| BKFunctionBegin tf ->
 					List.iter (fun (v,_) ->
-						declare_var g v bb;
-						add_var_def g bb v
+						add_var_def bb (create_var_info g bb v)
 					) tf.tf_args;
 				| _ ->
 					()
 			end;
 			let infer e = match e.eexpr with
 			| TVar(v,eo) ->
-				declare_var g v bb;
-				if eo <> None then add_var_def g bb v;
+				let vi = create_var_info g bb v in
+				if eo <> None then add_var_def bb vi
 			| TBinop(OpAssign,{eexpr = TLocal v},_) ->
-				add_var_def g bb v
+				add_var_def bb (get_var_info g v)
 			| _ ->
 				()
 			in

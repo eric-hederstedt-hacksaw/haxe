@@ -80,37 +80,23 @@ module Ssa = struct
 			end
 		) ctx.graph.g_var_infos
 
-	let set_reaching_def g v vo =
-		let vi = get_var_info g v in
-		vi.vi_reaching_def <- vo
-
-	let get_reaching_def g v =
-		(get_var_info g v).vi_reaching_def
-
 	let rec dominates bb_dom bb =
 		bb_dom == bb || bb.bb_dominator == bb_dom || (bb.bb_dominator != bb && dominates bb_dom bb.bb_dominator)
 
-	let dominates ctx r bb =
-		let l = (get_var_info ctx.graph r).vi_writes in
-		List.exists (fun bb' -> dominates bb' bb) l
-
 	let update_reaching_def ctx v bb =
-		let rec loop r = match r with
-			| Some r ->
-				if dominates ctx r bb then
-					Some r
-				else
-					loop (get_reaching_def ctx.graph r)
-			| None ->
-				None
+		let vi = get_var_info ctx.graph v in
+		let rec loop = function
+			| Some r as current ->
+				if List.exists (fun bb' -> dominates bb' bb) r.vi_writes then current
+				else loop r.vi_reaching_def
+			| None -> None
 		in
-		let v' = (loop (get_reaching_def ctx.graph v)) in
-		set_reaching_def ctx.graph v v'
+		vi.vi_reaching_def <- loop vi.vi_reaching_def;
+		vi
 
-	let local ctx e v bb =
-		update_reaching_def ctx v bb;
-		match get_reaching_def ctx.graph v with
-			| Some v' -> v'
+	let local ctx v bb =
+		match (update_reaching_def ctx v bb).vi_reaching_def with
+			| Some vi -> vi.vi_var
 			| None -> v
 
 	let update_phi ctx edge =
@@ -124,7 +110,7 @@ module Ssa = struct
 						e
 					else match e.eexpr with
 					| TLocal v ->
-						let v' = local ctx e v edge.cfg_from in
+						let v' = local ctx v edge.cfg_from in
 						add_ssa_edge ctx.graph v' bb (LUPhi i);
 						{e with eexpr = TLocal v'}
 					| _ ->
@@ -140,21 +126,21 @@ module Ssa = struct
 
 	let rec rename_in_block ctx bb =
 		let write_var v luk =
-			update_reaching_def ctx v bb;
+			let vi = update_reaching_def ctx v bb in
 			let v' = alloc_var v.v_kind v.v_name v.v_type v.v_pos in
-			declare_var ctx.graph v' bb;
+			let vi' = create_var_info ctx.graph bb v' in
 			v'.v_meta <- v.v_meta;
 			if has_var_flag v VCaptured then add_var_flag v' VCaptured;
-			add_var_def ctx.graph bb v';
-			set_reaching_def ctx.graph v' (get_reaching_def ctx.graph v);
-			set_reaching_def ctx.graph v (Some v');
-			set_var_value ctx.graph v' bb luk;
-			add_var_origin ctx.graph v' v;
+			add_var_def bb vi';
+			vi'.vi_reaching_def <- vi.vi_reaching_def;
+			vi.vi_reaching_def <- Some vi';
+			vi'.vi_value <- Some (bb,luk);
+			vi'.vi_origin <- v;
 			v'
 		in
 		let rec loop luk e = match e.eexpr with
 			| TLocal v ->
-				let v' = local ctx e v bb in
+				let v' = local ctx v bb in
 				add_ssa_edge ctx.graph v' bb luk;
 				{e with eexpr = TLocal v'}
 			| TVar(v,Some e1) ->
@@ -663,15 +649,15 @@ module LocalDce = struct
 			if not (is_used v) then begin
 				add_var_flag v VAnalyzed;
 				(try expr (get_var_value ctx.graph v) with Not_found -> ());
-				begin match Ssa.get_reaching_def ctx.graph v with
+				begin match (get_var_info ctx.graph v).vi_reaching_def with
 					| None ->
 						(* We don't want to fully recurse for the origin variable because we don't care about its
 						   reaching definition (issue #10972). Simply marking it as being used should be sufficient. *)
 						let v' = get_var_origin ctx.graph v in
 						if not (is_used v') then
 							add_var_flag v' VAnalyzed
-					| Some v ->
-						use v;
+					| Some vi ->
+						use vi.vi_var;
 				end
 			end
 		and expr e = match e.eexpr with
