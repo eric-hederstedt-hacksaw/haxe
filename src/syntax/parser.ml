@@ -113,12 +113,38 @@ let error m p = raise (Error (m,p))
 let special_identifier_files : (Path.UniqueKey.t,string) Hashtbl.t = Hashtbl.create 0
 
 module TokenCache = struct
-	let cache = ref (DynArray.create ())
-	let add (token : (token * pos)) = DynArray.add (!cache) token
-	let get index = DynArray.get (!cache) index
+	(* Keep the complete history for syntax recovery and conditional parsing.
+	   Grow in small chunks so that appending tokens neither copies the history
+	   nor writes each new token into a major-heap array. *)
+	let chunk_size = 128
+
+	type t = {
+		chunks : (token * pos) array DynArray.t;
+		mutable current : (token * pos) array;
+		mutable length : int;
+	}
+
+	let create () = { chunks = DynArray.create(); current = [||]; length = 0 }
+	let cache = ref (create ())
+
+	let add token =
+		let c = !cache in
+		let i = c.length mod chunk_size in
+		if i = 0 then begin
+			c.current <- Array.make chunk_size token;
+			DynArray.add c.chunks c.current
+		end else
+			c.current.(i) <- token;
+		c.length <- c.length + 1
+
+	let get index =
+		let c = !cache in
+		if index < 0 || index >= c.length then raise (DynArray.Invalid_arg (index,"get","index"));
+		(DynArray.get c.chunks (index / chunk_size)).(index mod chunk_size)
+
 	let clear () =
 		let old_cache = !cache in
-		cache := DynArray.create ();
+		cache := create ();
 		(fun () -> cache := old_cache)
 end
 
