@@ -488,14 +488,14 @@ module Graph = struct
 
 	(* Infers the dominance frontier for all reachable blocks. This function should only be run once. *)
 	let infer_dominance_frontier g =
+		let rec loop target bb =
+			if bb != g.g_unreachable && bb != target && bb != target.bb_dominator then begin
+				bb.bb_df <- target :: bb.bb_df;
+				if bb.bb_dominator != bb then loop target bb.bb_dominator
+			end
+		in
 		iter_edges g (fun edge ->
-			let rec loop bb =
-				if bb != g.g_unreachable && bb != edge.cfg_to && bb != edge.cfg_to.bb_dominator then begin
-					if edge.cfg_to != g.g_exit then bb.bb_df <- edge.cfg_to :: bb.bb_df;
-					if bb.bb_dominator != bb then loop bb.bb_dominator
-				end
-			in
-			loop edge.cfg_from
+			if edge.cfg_to != g.g_exit then loop edge.cfg_to edge.cfg_from
 		)
 
 	(* Infers variable declarations and definitions. This function should only be run once. *)

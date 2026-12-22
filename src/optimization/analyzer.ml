@@ -88,14 +88,11 @@ module Ssa = struct
 		| Some r when not (dominates r.vi_bb_declare bb) -> reaching_def bb r.vi_reaching_def
 		| current -> current
 
-	let update_reaching_def g v bb =
-		let vi = get_var_info g v in
-		vi.vi_reaching_def <- reaching_def bb vi.vi_reaching_def;
-		vi
-
 	let read_var g v bb use =
-		let vi = update_reaching_def g v bb in
-		match vi.vi_reaching_def with
+		let vi = get_var_info g v in
+		let def = reaching_def bb vi.vi_reaching_def in
+		if def != vi.vi_reaching_def then vi.vi_reaching_def <- def;
+		match def with
 		| Some r ->
 			r.vi_ssa_edges <- use :: r.vi_ssa_edges;
 			r.vi_var
@@ -131,13 +128,14 @@ module Ssa = struct
 
 	let rename g =
 		let write_var v ((bb,_) as use) =
-			let vi = update_reaching_def g v bb in
+			let vi = get_var_info g v in
+			let def = reaching_def bb vi.vi_reaching_def in
 			let v' = alloc_var v.v_kind v.v_name v.v_type v.v_pos in
 			let vi' = create_var_info g bb v' in
 			v'.v_meta <- v.v_meta;
 			if has_var_flag v VCaptured then add_var_flag v' VCaptured;
 			add_var_def bb vi';
-			vi'.vi_reaching_def <- vi.vi_reaching_def;
+			vi'.vi_reaching_def <- def;
 			vi.vi_reaching_def <- Some vi';
 			vi'.vi_value <- Some use;
 			vi'.vi_origin <- v;
@@ -211,9 +209,6 @@ module DataFlow (M : DataFlowApi) = struct
 	open Graph
 	open BasicBlock
 
-	let get_ssa_edges_from g v =
-		(get_var_info g v).vi_ssa_edges
-
 	let apply ctx =
 		let g = ctx.graph in
 		(* SSA gives each variable a dense index in this graph. *)
@@ -221,30 +216,39 @@ module DataFlow (M : DataFlowApi) = struct
 		let transfer = M.transfer ctx cells in
 		let ssa_work_list = ref [] in
 		let cfg_work_list = ref g.g_root.bb_outgoing in
-		let add_ssa_edge edge =
-			ssa_work_list := edge :: !ssa_work_list
+		let add_cfg_edges edges =
+			cfg_work_list := List.rev_append edges !cfg_work_list
 		in
-		let add_cfg_edge edge =
-			cfg_work_list := edge :: !cfg_work_list
+		let merge acc e =
+			if M.equals acc (transfer e) then acc else M.bottom
+		in
+		let rec collect_inputs acc el edges = match el,edges with
+			| e :: el,edge :: edges ->
+				collect_inputs (if has_edge_flag edge M.flag then e :: acc else acc) el edges
+			| [],[] -> acc
+			| _ -> invalid_arg "List.fold_left2"
 		in
 		let visit_phi bb el =
-			(* Evaluate active inputs in reverse incoming-edge order. *)
-			let el = List.fold_left2 (fun acc e edge ->
-				if has_edge_flag edge M.flag then e :: acc else acc
-			) [] el bb.bb_incoming in
-			match el with
+			(* Evaluate active inputs in reverse incoming-edge order. The
+			   common two-way join needs no temporary list. *)
+			match el,bb.bb_incoming with
+			| [e1;e2],[a;b] ->
+				if has_edge_flag b M.flag then
+					let v = transfer e2 in
+					if has_edge_flag a M.flag then merge v e1 else v
+				else if has_edge_flag a M.flag then transfer e1 else M.bottom
+			| _ ->
+				match collect_inputs [] el bb.bb_incoming with
 				| [] -> M.bottom
-				| e :: el ->
-					List.fold_left (fun acc e ->
-						if M.equals acc (transfer e) then acc else M.bottom
-					) (transfer e) el
+				| e :: el -> List.fold_left merge (transfer e) el
 		in
 		let set_lattice_cell v e =
 			let i = var_index v in
 			let e' = cells.(i) in
 			cells.(i) <- e;
 			if M.follow_ssa && not (M.equals e e') then
-				List.iter add_ssa_edge (get_ssa_edges_from g v);
+				let vi = DynArray.get g.g_var_infos i in
+				ssa_work_list := List.rev_append vi.vi_ssa_edges !ssa_work_list
 		in
 		let visit_assignment bb v e =
 			match e.eexpr with
@@ -287,7 +291,7 @@ module DataFlow (M : DataFlowApi) = struct
 						| [],maybe -> maybe @ also
 						| yes,_ -> yes @ also
 				end in
-				List.iter add_cfg_edge edges;
+				add_cfg_edges edges;
 				true
 			| _ ->
 				false
@@ -325,7 +329,7 @@ module DataFlow (M : DataFlowApi) = struct
 					   needs to schedule the block's other expressions and successors. *)
 					if not (has_block_flag bb M.flag) || bb == g.g_root then begin
 						add_block_flag bb M.flag;
-						if not (visit_expressions bb) then List.iter add_cfg_edge bb.bb_outgoing
+						if not (visit_expressions bb) then add_cfg_edges bb.bb_outgoing
 					end
 				end;
 				loop();
