@@ -443,22 +443,27 @@ module Fusion = struct
 	open AnalyzerConfig
 	open InterferenceReport
 
-	module VarTable = Hashtbl.Make(struct
-		type t = int
-		let equal (a : int) b = a = b
-		let hash i = i
-	end)
-
 	type usage = {
+		id : int;
 		mutable reads : int;
 		mutable writes : int;
 	}
 
-	let usage vars v =
-		try VarTable.find vars v.v_id with Not_found ->
-			let counts = {reads = 0; writes = 0} in
-			VarTable.add vars v.v_id counts;
+	(* Fusion runs after the analyzer indices have been restored. Size the
+	   buckets from the graph, but keep counting by original variable ID. *)
+	let rec make_vars n size =
+		if size >= n then Array.make size [] else make_vars n (size * 2)
+
+	let rec find_usage vars slot id = function
+		| u :: rest -> if u.id = id then u else find_usage vars slot id rest
+		| [] ->
+			let counts = {id; reads = 0; writes = 0} in
+			vars.(slot) <- counts :: vars.(slot);
 			counts
+
+	let usage vars v =
+		let slot = v.v_id land (Array.length vars - 1) in
+		find_usage vars slot v.v_id vars.(slot)
 
 	let infer_from_texpr vars e =
 		let rec loop e = match e.eexpr with
@@ -518,7 +523,7 @@ module Fusion = struct
 		let config = actx.AnalyzerTypes.config in
 		let com = actx.com in
 		let changed = ref false in
-		let vars = VarTable.create 0 in
+		let vars = make_vars (AnalyzerTypes.Graph.Table.length actx.graph.g_var_infos) 8 in
 		let dec_reads v =
 			let u = usage vars v in
 			u.reads <- u.reads - 1
@@ -601,7 +606,7 @@ module Fusion = struct
 				AnalyzerTypes.time_pass actx ["<-";"fusion";"block_element"] (block_element ~loop_bottom acc) el
 		in
 		let can_be_fused v e =
-			let {reads = num_uses; writes = num_writes} = usage vars v in
+			let {reads = num_uses; writes = num_writes; _} = usage vars v in
 			let single_use = num_uses <= 1 && num_writes = 0 in
 			let can_be_used_as_value = (single_use || config.fusion_debug) && can_be_used_as_value com e in
 			let is_compiler_generated = match v.v_kind with VUser _ | VInlined -> false | _ -> true in
