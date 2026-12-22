@@ -152,6 +152,8 @@ let mk_typedef m path pos name_pos t =
 		t_restore = (fun () -> ());
 	}
 
+let empty_dependencies = PMap.create Int.compare
+
 let module_extra file sign time kind policy =
 	{
 		m_file = Path.UniqueKey.create_lazy file;
@@ -166,7 +168,7 @@ let module_extra file sign time kind policy =
 		m_checked = 0;
 		m_time = time;
 		m_processed = 0;
-		m_deps = PMap.empty;
+		m_deps = empty_dependencies;
 		m_kind = kind;
 		m_binded_res = PMap.empty;
 		m_if_feature = [];
@@ -237,7 +239,11 @@ let null_abstract = {
 
 let add_dependency ?(skip_postprocess=false) m mdep =
 	if m != null_module && m != mdep then begin
-		m.m_extra.m_deps <- PMap.add mdep.m_id mdep m.m_extra.m_deps;
+		(* Repeated references to the same module don't need a new map,
+		   but still invalidate the post-processing mark. *)
+		let deps = m.m_extra.m_deps in
+		if not (try PMap.find mdep.m_id deps == mdep with Not_found -> false) then
+			m.m_extra.m_deps <- PMap.add mdep.m_id mdep deps;
 		(* In case the module is cached, we'll have to run post-processing on it again (issue #10635) *)
 		if not skip_postprocess then m.m_extra.m_processed <- 0
 	end
