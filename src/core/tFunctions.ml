@@ -393,6 +393,16 @@ let apply_params ?stack cparams params t =
 	and map_params stack cparams params = function
 		| [t] -> [loop stack cparams params t]
 		| tl -> List.map (loop stack cparams params) tl
+	(* Function arguments are immutable. Reuse an unchanged suffix, but
+	   always build a fresh TFun so lazy types see the same substitution. *)
+	and map_args stack cparams params depth tl = match tl with
+		| [] -> []
+		| _ when depth = 0 -> List.map (fun (s,o,t) -> s,o,loop stack cparams params t) tl
+		| ((s,o,t) as arg) :: rest ->
+			let t' = loop stack cparams params t in
+			let rest' = map_args stack cparams params (depth - 1) rest in
+			if t' != t then (s,o,t') :: rest'
+			else if rest' == rest then tl else arg :: rest'
 	and apply stack cparams params t =
 		match t with
 		| TMono r ->
@@ -473,12 +483,7 @@ let apply_params ?stack cparams params t =
 				TInst (c,map_params stack cparams params tl))
 		| TFun (tl,r) ->
 			let r = loop stack cparams params r in
-			let args = match tl with
-				| [] -> []
-				| [s,o,t] -> [s,o,loop stack cparams params t]
-				| _ -> List.map (fun (s,o,t) -> s,o,loop stack cparams params t) tl
-			in
-			TFun (args,r)
+			TFun (map_args stack cparams params 128 tl,r)
 		| TAnon a ->
 			let fields = PMap.map (fun f -> { f with cf_type = loop stack cparams params f.cf_type }) a.a_fields in
 			mk_anon ~fields a.a_status
