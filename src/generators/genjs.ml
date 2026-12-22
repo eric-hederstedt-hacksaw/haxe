@@ -289,13 +289,29 @@ let write_mappings ctx smap =
 		(String.concat "," (List.map (fun s -> "\"file:///" ^ to_url s ^ "\"") sources)) ^
 		"],\n");
 	if Common.defined ctx.com Define.SourceMapContent then begin
+		(* Reuse the read and escape buffers across sources. Only write a
+		   source after reading it successfully, so errors still emit null. *)
+		let chunk = Bytes.create 16384 in
+		let content = Buffer.create 16384 in
+		let rec read ch =
+			let n = input ch chunk 0 (Bytes.length chunk) in
+			if n > 0 then begin
+				StringHelper.add_escaped content (Bytes.unsafe_to_string chunk) n;
+				read ch
+			end
+		in
+		let read_source file =
+			Buffer.clear content;
+			let ch = open_in_bin file in
+			Std.finally (fun () -> close_in ch) read ch
+		in
 		output_string channel "\"sourcesContent\":[";
 		List.iteri (fun i s ->
 			if i > 0 then output_char channel ',';
-			match StringHelper.s_escape (Std.input_file ~bin:true s) with
-			| content ->
+			match read_source s with
+			| () ->
 				output_char channel '"';
-				output_string channel content;
+				Buffer.output_buffer channel content;
 				output_char channel '"'
 			| exception _ -> output_string channel "null"
 		) sources;

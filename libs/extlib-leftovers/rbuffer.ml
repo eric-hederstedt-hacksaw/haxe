@@ -193,7 +193,7 @@ let rec add_channel b ic len =
 let output_buffer oc b =
   let rec loop wl = match wl with
     | Str s :: wl ->
-      output oc (Bytes.of_string s) 0 (String.length s);
+      output_string oc s;
       loop wl
     | App( l, r, _) :: wl ->
       loop (l :: r :: wl)

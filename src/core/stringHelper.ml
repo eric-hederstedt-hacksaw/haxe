@@ -36,9 +36,8 @@ let check_uppercase x =
 	else if not (starts_uppercase_identifier x) then
 		failwith "Class name must start with an uppercase letter"
 
-let s_escape ?(hex=true) s =
-	let b = Buffer.create (String.length s) in
-	for i = 0 to (String.length s) - 1 do
+let add_escaped ?(hex=true) b s len =
+	for i = 0 to len - 1 do
 		match s.[i] with
 		| '\n' -> Buffer.add_string b "\\n"
 		| '\t' -> Buffer.add_string b "\\t"
@@ -47,5 +46,9 @@ let s_escape ?(hex=true) s =
 		| '\\' -> Buffer.add_string b "\\\\"
 		| c when int_of_char c < 32 && hex -> Buffer.add_string b (Printf.sprintf "\\x%.2X" (int_of_char c))
 		| c -> Buffer.add_char b c
-	done;
+	done
+
+let s_escape ?(hex=true) s =
+	let b = Buffer.create (String.length s) in
+	add_escaped ~hex b s (String.length s);
 	Buffer.contents b
