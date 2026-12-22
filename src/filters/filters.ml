@@ -1048,13 +1048,16 @@ let run tctx main before_destruction =
 	if com.platform <> Cross then Analyzer.Run.run_on_types com new_types;
 	com.stage <- CAnalyzerDone;
 	let locals = RenameVars.init com in
+	(* Neither final returns nor renaming can introduce a break. *)
+	let has_break = ref false in
+	let sanitize = Optimizer.sanitize ~on_break:(fun () -> has_break := true) com in
 	let filters = [
-		"sanitize",Optimizer.sanitize com;
+		"sanitize",(fun e -> has_break := false; sanitize e);
 		"add_final_return",if com.config.pf_add_final_return then add_final_return else (fun e -> e);
 		"RenameVars",(match com.platform with
 		| Eval -> (fun e -> e)
 		| _ -> (fun e -> RenameVars.run tctx.curclass.cl_path locals e));
-		"mark_switch_break_loops",mark_switch_break_loops;
+		"mark_switch_break_loops",(fun e -> if !has_break then mark_switch_break_loops e else e);
 	] in
 	List.iter (run_expression_filters (timer_label detail_times ["expr 2"]) tctx filters) new_types;
 	let t = filter_timer detail_times ["callbacks"] in

@@ -230,15 +230,16 @@ let reduce_expr e =
 	| _ ->
 		e
 
-let map_and_sanitize com reduce =
+let map_and_sanitize ?(on_break=ignore) com reduce =
 	let rec loop e = match e.eexpr with
 		| TConst TNull -> sanitize_expr com e
-		| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TBreak | TContinue -> e
+		| TBreak -> on_break (); e
+		| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TContinue -> e
 		| _ -> sanitize_expr com (reduce loop (Type.map_expr loop e))
 	in
 	loop
 
-let sanitize com = map_and_sanitize com (fun _ e -> reduce_expr e)
+let sanitize ?on_break com = map_and_sanitize ?on_break com (fun _ e -> reduce_expr e)
 
 (* ---------------------------------------------------------------------- *)
 (* REDUCE *)
