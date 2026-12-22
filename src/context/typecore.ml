@@ -68,7 +68,7 @@ type typer_module = {
 }
 
 type typer_globals = {
-	mutable delayed : (typer_pass * (unit -> unit) list) list;
+	mutable delayed : (typer_pass * (unit -> unit) list * (unit -> unit) list) list;
 	mutable debug_delayed : (typer_pass * ((unit -> unit) * string * typer) list) list;
 	doinline : bool;
 	retain_meta : bool;
@@ -366,29 +366,24 @@ let gen_local ctx t p =
 let is_gen_local v =
 	String.unsafe_get v.v_name 0 = String.unsafe_get gen_local_prefix 0
 
-let delay ctx p f =
+(* Keep one entry per pass. Normal tasks run most recent first, late tasks
+   in insertion order, including tasks added during a flush. *)
+let add_delayed ctx p f late =
 	let rec loop = function
-		| [] -> [p,[f]]
-		| (p2,l) :: rest ->
-			if p2 = p then
-				(p, f :: l) :: rest
-			else if p2 < p then
-				(p2,l) :: loop rest
+		| (p2,tasks,pending) :: rest when p2 = p ->
+			if late then
+				(p,tasks,f :: pending) :: rest
 			else
-				(p,[f]) :: (p2,l) :: rest
+				(p,f :: tasks,pending) :: rest
+		| ((p2,_,_) as entry) :: rest when p2 < p ->
+			entry :: loop rest
+		| rest ->
+			(p,[f],[]) :: rest
 	in
 	ctx.g.delayed <- loop ctx.g.delayed
 
-let delay_late ctx p f =
-	let rec loop = function
-		| [] -> [p,[f]]
-		| (p2,l) :: rest ->
-			if p2 <= p then
-				(p2,l) :: loop rest
-			else
-				(p,[f]) :: (p2,l) :: rest
-	in
-	ctx.g.delayed <- loop ctx.g.delayed
+let delay ctx p f = add_delayed ctx p f false
+let delay_late ctx p f = add_delayed ctx p f true
 
 let delay_if_mono ctx p t f = match follow t with
 	| TMono _ ->
@@ -398,12 +393,14 @@ let delay_if_mono ctx p t f = match follow t with
 
 let rec flush_pass ctx p (where:string) =
 	match ctx.g.delayed with
-	| (p2,l) :: rest when p2 <= p ->
-		(match l with
-		| [] ->
+	| (p2,tasks,pending) :: rest when p2 <= p ->
+		(match tasks,pending with
+		| [],[] ->
 			ctx.g.delayed <- rest;
-		| f :: l ->
-			ctx.g.delayed <- (p2,l) :: rest;
+		| [],_ ->
+			ctx.g.delayed <- (p2,List.rev pending,[]) :: rest
+		| f :: l,_ ->
+			ctx.g.delayed <- (p2,l,pending) :: rest;
 			f());
 		flush_pass ctx p where
 	| _ ->
