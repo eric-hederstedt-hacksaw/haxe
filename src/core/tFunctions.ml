@@ -520,6 +520,10 @@ let rec follow t =
 		follow (lazy_type f)
 	| TType (t,tl) ->
 		follow (apply_typedef t tl)
+	(* Most abstracts have no parameters. Avoid loading their path just
+	   to rule out Null<T>. *)
+	| TAbstract(_,[]) ->
+		t
 	| TAbstract({a_path = [],"Null"},[t]) ->
 		follow t
 	| _ -> t
@@ -557,6 +561,8 @@ let rec follow_without_type t =
 		| _ -> t)
 	| TLazy f ->
 		follow_without_type (lazy_type f)
+	| TAbstract(_,[]) ->
+		t
 	| TAbstract({a_path = [],"Null"},[t]) ->
 		follow_without_type t
 	| _ -> t
