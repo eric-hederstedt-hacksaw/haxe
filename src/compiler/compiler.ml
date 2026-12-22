@@ -306,7 +306,8 @@ let finalize_typing ctx tctx =
 let filter ctx tctx before_destruction =
 	let t = Timer.timer ["filters"] in
 	DeprecationCheck.run ctx.com;
-	run_or_diagnose ctx (fun () -> Filters.run tctx ctx.com.main before_destruction);
+	let save_state = ctx.comm.is_server || ctx.has_next in
+	run_or_diagnose ctx (fun () -> Filters.run ~save_state tctx ctx.com.main before_destruction);
 	t()
 
 let compile ctx actx =

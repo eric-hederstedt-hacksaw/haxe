@@ -866,11 +866,22 @@ let update_cache_dependencies com t =
 			()
 
 (* Saves a class state so it can be restored later, e.g. after DCE or native path rewrite *)
-let save_class_state ctx t =
+let save_class_state ~save_state ctx t =
 	(* Update m_processed here. This means that nothing should add a dependency afterwards because
 	   then the module is immediately considered uncached again *)
 	(t_infos t).mt_module.m_extra.m_processed <- ctx.com.compilation_step;
 	match t with
+	| TClassDecl c when not save_state ->
+		(* The final offline compilation won't restore these classes. Mark
+		   the fields as usual without retaining a snapshot of every local. *)
+		let mark cf = add_class_field_flag cf CfPostProcessed in
+		let field cf =
+			mark cf;
+			List.iter mark cf.cf_overloads
+		in
+		Option.may field c.cl_constructor;
+		List.iter field c.cl_ordered_fields;
+		List.iter field c.cl_ordered_statics
 	| TClassDecl c ->
 		let vars = ref [] in
 		let has_try = ref false in
@@ -969,7 +980,7 @@ let save_class_state ctx t =
 			a.a_meta <- List.filter (fun (m,_,_) -> m <> Meta.ValueUsed) a.a_meta
 		)
 
-let run tctx main before_destruction =
+let run ?(save_state=true) tctx main before_destruction =
 	let com = tctx.com in
 	let detail_times = Common.defined com DefineList.FilterTimes in
 	let new_types = List.filter (fun t ->
@@ -1089,7 +1100,7 @@ let run tctx main before_destruction =
 	let t = filter_timer detail_times ["save state"] in
 	List.iter (fun mt ->
 		update_cache_dependencies com mt;
-		save_class_state tctx mt
+		save_class_state ~save_state tctx mt
 	) new_types;
 	t();
 	com.stage <- CSaveDone;
