@@ -178,24 +178,13 @@ module Ssa = struct
 		rename ctx.graph
 end
 
-module type DataFlowApi = sig
-	type t
-	val flag : BasicBlock.flag
-	val transfer : analyzer_context -> t array -> texpr -> t
-	val equals : t -> t -> bool                                   (* The equality function *)
-	val bottom : t                                                (* The bottom element of the lattice *)
-	val top : t                                                   (* The top element of the lattice *)
-	val commit : analyzer_context -> t array -> unit
-	val follow_ssa : bool                                         (* Whether transfer depends on other lattice cells *)
-	val conditional : bool                                        (* Whether or not conditional branches are checked *)
-end
-
 (*
-	DataFlow provides a framework for data flow analysis. It follows CFG edges from the root of the graph
-	and visits the expressions and SSA-phi expressions of blocks on its way.
+	ConstPropagation implements sparse conditional constant propagation. Its lattice consists of
+	constants and enum values, but only the former are propagated. Enum values are treated as immutable
+	data tuples and allow extracting constants, their index or other enum values.
 
-	If transfer reads lattice cells, changes to a variable's cell are propagated to its uses by following
-	the variable's SSA edges.
+	Follow CFG edges from the root of the graph and propagate changes to a variable's cell to its
+	uses by following the variable's SSA edges.
 
 	A conditional branch edge (CFGCondBranch and CFGCondElse) is only followed if the available information
 	suggests that it might be executable. This causes information from dead branches to not be taken into
@@ -205,26 +194,38 @@ end
 
 	The algorithm continues until no further changes occur.
 *)
-module DataFlow (M : DataFlowApi) = struct
+module ConstPropagation = struct
 	open Graph
 	open BasicBlock
 
-	let apply ctx =
-		let g = ctx.graph in
-		(* SSA gives each variable a dense index in this graph. *)
-		let cells = Array.make (Table.length g.g_var_infos) M.top in
-		let transfer = M.transfer ctx cells in
+	type t =
+		| Top
+		| Bottom
+		| Null of Type.t
+		| Const of tconstant
+		| EnumValue of int * t list
+		| ModuleType of module_type * Type.t
+
+	let equals lat1 lat2 = match lat1,lat2 with
+		| Top,Top | Bottom,Bottom -> true
+		| Const ct1,Const ct2 -> ct1 = ct2
+		| Null t1,Null t2 -> t1 == t2
+		| EnumValue(i1,[]),EnumValue(i2,[]) -> i1 = i2
+		| ModuleType(mt1,_),ModuleType (mt2,_) -> mt1 == mt2
+		| _ -> false
+
+	let propagate g (cells : t array) transfer =
 		let ssa_work_list = ref [] in
 		let cfg_work_list = ref g.g_root.bb_outgoing in
 		let add_cfg_edges edges =
 			cfg_work_list := List.rev_append edges !cfg_work_list
 		in
 		let merge acc e =
-			if M.equals acc (transfer e) then acc else M.bottom
+			if equals acc (transfer e) then acc else Bottom
 		in
 		let rec collect_inputs acc el edges = match el,edges with
 			| e :: el,edge :: edges ->
-				collect_inputs (if has_edge_flag edge M.flag then e :: acc else acc) el edges
+				collect_inputs (if has_edge_flag edge FlagExecutable then e :: acc else acc) el edges
 			| [],[] -> acc
 			| _ -> invalid_arg "List.fold_left2"
 		in
@@ -233,20 +234,20 @@ module DataFlow (M : DataFlowApi) = struct
 			   common two-way join needs no temporary list. *)
 			match el,bb.bb_incoming with
 			| [e1;e2],[a;b] ->
-				if has_edge_flag b M.flag then
+				if has_edge_flag b FlagExecutable then
 					let v = transfer e2 in
-					if has_edge_flag a M.flag then merge v e1 else v
-				else if has_edge_flag a M.flag then transfer e1 else M.bottom
+					if has_edge_flag a FlagExecutable then merge v e1 else v
+				else if has_edge_flag a FlagExecutable then transfer e1 else Bottom
 			| _ ->
 				match collect_inputs [] el bb.bb_incoming with
-				| [] -> M.bottom
+				| [] -> Bottom
 				| e :: el -> List.fold_left merge (transfer e) el
 		in
 		let set_lattice_cell v e =
 			let i = var_index v in
 			let e' = cells.(i) in
 			cells.(i) <- e;
-			if M.follow_ssa && not (M.equals e e') then
+			if not (equals e e') then
 				let vi = Table.get g.g_var_infos i in
 				ssa_work_list := List.rev_append vi.vi_ssa_edges !ssa_work_list
 		in
@@ -255,7 +256,7 @@ module DataFlow (M : DataFlowApi) = struct
 			| TCall({eexpr = TConst (TString "phi")},el) ->
 				set_lattice_cell v (visit_phi bb el)
 			| _ ->
-				if has_block_flag bb M.flag then
+				if has_block_flag bb FlagExecutable then
 					set_lattice_cell v (transfer e)
 		in
 		let visit_expression bb cond_branch e =
@@ -263,9 +264,9 @@ module DataFlow (M : DataFlowApi) = struct
 			| TBinop(OpAssign,{eexpr = TLocal v},e2) | TVar(v,Some e2) ->
 				visit_assignment bb v e2;
 				false
-			| _ when M.conditional && cond_branch ->
+			| _ when cond_branch ->
 				let e1 = transfer e in
-				let edges = if e1 == M.bottom || e1 == M.top then
+				let edges = if e1 == Bottom || e1 == Top then
 					bb.bb_outgoing
 				else begin
 					let rec loop yes maybe also edges = match edges with
@@ -273,7 +274,7 @@ module DataFlow (M : DataFlowApi) = struct
 							begin match edge.cfg_kind with
 							| CFGCondBranch e ->
 								let e = transfer e in
-								if M.equals e e1 then
+								if equals e e1 then
 									loop (edge :: yes) maybe also edges
 								else
 									loop yes maybe also edges
@@ -321,14 +322,14 @@ module DataFlow (M : DataFlowApi) = struct
 		let rec loop () = match !cfg_work_list,!ssa_work_list with
 			| edge :: edges,_ ->
 				cfg_work_list := edges;
-				if not (has_edge_flag edge M.flag) then begin
+				if not (has_edge_flag edge FlagExecutable) then begin
 					let bb = edge.cfg_to in
-					add_edge_flag edge M.flag;
+					add_edge_flag edge FlagExecutable;
 					visit_phis bb;
 					(* Every new incoming edge updates the phis. Only the first
 					   needs to schedule the block's other expressions and successors. *)
-					if not (has_block_flag bb M.flag) || bb == g.g_root then begin
-						add_block_flag bb M.flag;
+					if not (has_block_flag bb FlagExecutable) || bb == g.g_root then begin
+						add_block_flag bb FlagExecutable;
 						if not (visit_expressions bb) then add_cfg_edges bb.bb_outgoing
 					end
 				end;
@@ -341,56 +342,11 @@ module DataFlow (M : DataFlowApi) = struct
 			| [],[] ->
 				()
 		in
-		if M.conditional || M.follow_ssa then
-			loop ()
-		else
-			(* Every reachable edge participates and transfer doesn't read other
-			   cells. Visit each SSA definition once, with all phi inputs ready. *)
-			iter_dom_tree g (fun bb ->
-				add_block_flag bb M.flag;
-				List.iter (fun edge -> add_edge_flag edge M.flag) bb.bb_incoming;
-				visit_phis bb;
-				ignore (visit_expressions bb)
-			);
-		M.commit ctx cells
-end
+		loop ()
 
-(*
-	ConstPropagation implements sparse conditional constant propagation using the DataFlow algorithm. Its lattice consists of
-	constants and enum values, but only the former are propagated. Enum values are treated as immutable data tuples and allow
-	extracting constants, their index or other enum values.
-
-	This module also deals with binop/unop optimization and standard API inlining.
-*)
-module ConstPropagation = DataFlow(struct
-	open BasicBlock
-
-	type t =
-		| Top
-		| Bottom
-		| Null of Type.t
-		| Const of tconstant
-		| EnumValue of int * t list
-		| ModuleType of module_type * Type.t
-
-	let conditional = true
-	let follow_ssa = true
-	let flag = FlagExecutable
-
-	let get_cell cells v =
+	let get_cell (cells : t array) v =
 		let i = v.v_analyzer_index in
 		if i < 0 then Top else cells.(i)
-
-	let top = Top
-	let bottom = Bottom
-
-	let equals lat1 lat2 = match lat1,lat2 with
-		| Top,Top | Bottom,Bottom -> true
-		| Const ct1,Const ct2 -> ct1 = ct2
-		| Null t1,Null t2 -> t1 == t2
-		| EnumValue(i1,[]),EnumValue(i2,[]) -> i1 = i2
-		| ModuleType(mt1,_),ModuleType (mt2,_) -> mt1 == mt2
-		| _ -> false
 
 	let wrap p = function
 		| Const ct -> mk (TConst ct) t_dynamic null_pos
@@ -514,61 +470,68 @@ module ConstPropagation = DataFlow(struct
 			if not (has_block_flag bb FlagExecutable) then bb.bb_dominator <- ctx.graph.Graph.g_unreachable;
 			dynarray_map commit bb.bb_el;
 			bb.bb_terminator <- terminator_map commit bb.bb_terminator;
-		);
-end)
+		)
+
+	let apply ctx =
+		let cells = Array.make (Table.length ctx.graph.g_var_infos) Top in
+		propagate ctx.graph cells (transfer ctx cells);
+		commit ctx cells
+end
 
 (*
 	Propagates local variables to other local variables.
 
 	Respects scopes on targets where it matters (all except JS).
 *)
-module CopyPropagation = DataFlow(struct
+module CopyPropagation = struct
 	open BasicBlock
 	open Graph
 
 	type t =
-		| Top
-		| Bottom
+		| NoCopy
 		| Local of tvar
 		| This of Type.t
 
-	let to_string = function
-		| Top -> "Top"
-		| Bottom -> "Bottom"
-		| Local v -> Printf.sprintf "%s<%i>" v.v_name v.v_id
-		| This _ -> "this"
+	let rec source e = match e.eexpr with
+		| TLocal v when not (has_var_flag v VCaptured) -> Local v
+		| TConst TThis -> This e.etype
+		| TParenthesis e1 | TMeta(_,e1) | TCast(e1,None) -> source e1
+		| _ -> NoCopy
 
-	let conditional = false
-	(* Transfer only inspects the expression. *)
-	let follow_ssa = false
-	let flag = FlagCopyPropagation
-
-	let top = Top
-	let bottom = Bottom
-
-	let equals t1 t2 = match t1,t2 with
-		| Top,Top -> true
-		| Bottom,Bottom -> true
-		| Local v1,Local v2 -> v1.v_id = v2.v_id
-		| This t1,This t2 -> t1 == t2
-		| _ -> false
-
-	let transfer ctx _cells e =
-		let rec loop e = match e.eexpr with
-			| TLocal v when not (has_var_flag v VCaptured) ->
-				Local v
-			| TConst TThis ->
-				This e.etype
-			| TParenthesis e1 | TMeta(_,e1) | TCast(e1,None) ->
-				loop e1
-			| _ ->
-				Bottom
+	(* Every incoming edge participates. A phi is a copy if all inputs
+	   name the same source. Keep the last input, as for constant propagation. *)
+	let phi_source bb el =
+		let merge acc e _ = match acc,source e with
+			| Local v,(Local v' as copy) when v.v_id = v'.v_id -> copy
+			| This t,(This t' as copy) when t == t' -> copy
+			| _ -> NoCopy
 		in
-		loop e
+		match el,bb.bb_incoming with
+		| e :: el,_ :: edges -> List.fold_left2 merge (source e) el edges
+		| [],[] -> NoCopy
+		| _ -> invalid_arg "List.fold_left2"
+
+	(* Copy sources don't depend on other cells. Collect them directly from
+	   SSA definitions, without scheduling or revisiting uses. *)
+	let collect g cells =
+		iter_dom_tree g (fun bb ->
+			add_block_flag bb FlagCopyPropagation;
+			List.iter (fun edge -> add_edge_flag edge FlagCopyPropagation) bb.bb_incoming;
+			let visit e = match e.eexpr with
+				| TBinop(OpAssign,{eexpr = TLocal v},e2) | TVar(v,Some e2) ->
+					cells.(var_index v) <- (match e2.eexpr with
+						| TCall({eexpr = TConst (TString "phi")},el) -> phi_source bb el
+						| _ -> source e2)
+				| _ -> ()
+			in
+			DynArray.iter visit bb.bb_phi;
+			DynArray.iter visit bb.bb_el;
+			terminator_iter visit bb.bb_terminator
+		)
 
 	let commit ctx cells =
 		let leave i e =
-			cells.(i) <- Top;
+			cells.(i) <- NoCopy;
 			e
 		in
 		let commit_block bb =
@@ -588,7 +551,7 @@ module CopyPropagation = DataFlow(struct
 							end
 						| This t ->
 							if type_change_ok ctx.com t v.v_type then mk (TConst TThis) t e.epos else leave i e
-						| Top | Bottom ->
+						| NoCopy ->
 							e
 					with Not_found ->
 						e
@@ -602,9 +565,14 @@ module CopyPropagation = DataFlow(struct
 			dynarray_map commit bb.bb_el;
 			bb.bb_terminator <- terminator_map commit bb.bb_terminator
 		in
-		if Array.exists (function Local _ | This _ -> true | _ -> false) cells then
+		if Array.exists (fun c -> c != NoCopy) cells then
 			Graph.iter_dom_tree ctx.graph commit_block
-end)
+
+	let apply ctx =
+		let cells = Array.make (Table.length ctx.graph.g_var_infos) NoCopy in
+		collect ctx.graph cells;
+		commit ctx cells
+end
 
 (*
 	LocalDce implements a mark & sweep dead code elimination. The mark phase follows the CFG edges of the graphs to find
