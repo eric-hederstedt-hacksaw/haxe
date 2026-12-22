@@ -137,22 +137,25 @@ let valid_js_ident s =
 	with Exit ->
 		false
 
-let field s = if not (valid_js_ident s) then "[\"" ^ s ^ "\"]" else "." ^ s
+let bracket_field s = "[\"" ^ s ^ "\"]"
+let field s = if valid_js_ident s then "." ^ s else bracket_field s
 let ident s = if String.length s >= 2 && Hashtbl.mem kwds s then "$" ^ s else s
 let check_var_declaration v = if String.length v.v_name >= 3 && Hashtbl.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
 
 let anon_field s = if Hashtbl.mem kwds s || not (valid_js_ident s) then "'" ^ s ^ "'" else s
-let static_field ctx c f =
+let static_field_name ctx c f =
 	let s = f.cf_name in
 	match s with
 	| "length" | "name" when not (has_class_flag c CExtern) || Meta.has Meta.HxGen c.cl_meta ->
 		(match f.cf_kind with
 		| Method _ when ctx.es_version >= 6 ->
-			"." ^ s
+			s
 		| _ ->
-			".$" ^ s)
-	| s ->
-		field s
+			"$" ^ s)
+	| _ -> s
+
+let static_field ctx c f =
+	field (static_field_name ctx c f)
 
 let module_field m f =
 	try
@@ -273,17 +276,38 @@ let flush ctx =
 	Rbuffer.output_buffer chan ctx.buf;
 	Rbuffer.clear ctx.buf
 
+let advance_column ctx n =
+	match ctx.smap with
+	| None -> ()
+	| Some smap -> smap.output_current_col <- smap.output_current_col + n
+
 let spr ctx s =
 	ctx.separator <- false;
 	if String.length s = 1 && s.[0] <> '\n' then begin
 		Rbuffer.add_char ctx.buf s.[0];
-		match ctx.smap with
-		| None -> ()
-		| Some smap -> smap.output_current_col <- smap.output_current_col + 1
+		advance_column ctx 1
 	end else begin
 		handle_newlines ctx s;
 		Rbuffer.add_string ctx.buf s
 	end
+
+(* These tokens cannot contain line breaks. Write them without concatenating
+   the surrounding punctuation or scanning the identifier a second time. *)
+let spr_delimited ctx c s =
+	ctx.separator <- false;
+	Rbuffer.add_char ctx.buf c;
+	Rbuffer.add_string ctx.buf s;
+	Rbuffer.add_char ctx.buf c;
+	advance_column ctx (String.length s + 2)
+
+let spr_field ctx s =
+	if valid_js_ident s then begin
+		ctx.separator <- false;
+		Rbuffer.add_char ctx.buf '.';
+		Rbuffer.add_string ctx.buf s;
+		advance_column ctx (String.length s + 1)
+	end else
+		spr ctx (bracket_field s)
 
 let print ctx =
 	ctx.separator <- false;
@@ -450,17 +474,7 @@ let is_dynamic_iterator ctx e =
 let gen_constant ctx p = function
 	| TInt i -> spr ctx (Int32.to_string i)
 	| TFloat s -> spr ctx s
-	| TString s ->
-		(* Escaping has already removed all line breaks. *)
-		let s = StringHelper.s_escape s in
-		ctx.separator <- false;
-		Rbuffer.add_char ctx.buf '"';
-		Rbuffer.add_string ctx.buf s;
-		Rbuffer.add_char ctx.buf '"';
-		begin match ctx.smap with
-		| None -> ()
-		| Some smap -> smap.output_current_col <- smap.output_current_col + String.length s + 2
-		end
+	| TString s -> spr_delimited ctx '"' (StringHelper.s_escape s)
 	| TBool b -> spr ctx (if b then "true" else "false")
 	| TNull -> spr ctx "null"
 	| TThis -> spr ctx (this ctx)
@@ -684,20 +698,20 @@ and gen_expr_body ctx e =
 		spr ctx "]";
 	| TBinop (op,{ eexpr = TField (x,f) },e2) when is_iterator_field_access f ->
 		gen_value ctx x;
-		spr ctx (field (field_name f));
-		spr ctx (" " ^ Ast.s_binop op ^ " ");
+		spr_field ctx (field_name f);
+		spr_delimited ctx ' ' (Ast.s_binop op);
 		gen_value ctx e2;
 	| TBinop ((OpEq | OpNotEq) as op,{ eexpr = TField (x,(FClosure _ as f)) },{ eexpr = TConst TNull }) ->
 		gen_value ctx x;
-		spr ctx (field (field_name f));
+		spr_field ctx (field_name f);
 		print ctx " %s null" (Ast.s_binop op)
 	| TBinop ((OpEq | OpNotEq) as op,{ eexpr = TConst TNull },{ eexpr = TField (x,(FClosure _ as f)) }) ->
 		print ctx "null %s " (Ast.s_binop op);
 		gen_value ctx x;
-		spr ctx (field (field_name f))
+		spr_field ctx (field_name f)
 	| TBinop (op,e1,e2) ->
 		gen_value ctx e1;
-		spr ctx (" " ^ Ast.s_binop op ^ " ");
+		spr_delimited ctx ' ' (Ast.s_binop op);
 		gen_value ctx e2;
 	| TField (x,f) when field_name f = "iterator" && is_dynamic_iterator ctx e ->
 		add_feature ctx "use.$iterator";
@@ -767,7 +781,7 @@ and gen_expr_body ctx e =
 		in
 		let x = skip x in
 		gen_value ctx x;
-		spr ctx (match f with FStatic(c,f) -> static_field ctx c f | FEnum _ | FInstance _ | FAnon _ | FDynamic _ | FClosure _ -> field (field_name f))
+		spr_field ctx (match f with FStatic(c,f) -> static_field_name ctx c f | _ -> field_name f)
 	| TTypeExpr t ->
 		spr ctx (ctx.type_accessor t)
 	| TParenthesis e ->
