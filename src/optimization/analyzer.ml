@@ -1033,8 +1033,7 @@ module Run = struct
 		end in
 		e
 
-	let run_on_expr actx e =
-		let is_real_function = there actx e in
+	let analyze_graph actx is_real_function =
 		time_pass actx ["->";"idom"] Graph.infer_immediate_dominators actx.graph;
 		time_pass actx ["->";"infer_scopes"] Graph.infer_scopes actx.graph;
 		time_pass actx ["->";"var writes"] Graph.infer_var_writes actx.graph;
@@ -1047,6 +1046,18 @@ module Run = struct
 			time_pass actx ["optimize";"local-dce"] LocalDce.apply actx;
 		end;
 		back_again actx is_real_function
+
+	let run_on_expr actx e =
+		let is_real_function = there actx e in
+		(* A leaf initializer returned unchanged by the synthetic function has
+		   no variables or control flow to analyze. Lower it first to preserve
+		   type checks and block IDs, and keep the full passes for diagnostics. *)
+		match e.eexpr,actx.entry.bb_terminator with
+		| (TConst _ | TTypeExpr _ | TField({eexpr = TTypeExpr _},(FEnum _ | FStatic _))),TermReturnValue(value,_)
+			when value == e && actx.config.debug_kind = DebugNone && not !Timer.measure_times ->
+			e
+		| _ ->
+			analyze_graph actx is_real_function
 
 	let reduce_control_flow com =
 		let rec loop e = match e.eexpr with
