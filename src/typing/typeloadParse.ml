@@ -57,7 +57,7 @@ let parse_file_from_lexbuf com file p lexbuf =
 	parse_result
 
 let parse_file_from_string com file p string =
-	parse_file_from_lexbuf com file p (Sedlexing.Utf8.from_string string)
+	parse_file_from_lexbuf com file p (Lexer.lexbuf_from_string string)
 
 let parse_file com file p =
 	let file_key = com.file_keys#get file in
@@ -77,7 +77,8 @@ let parse_file com file p =
 		parse_file_from_string com file p s
 	| _ ->
 		let ch = try open_in_bin file with _ -> typing_error ("Could not open " ^ file) p in
-		Std.finally (fun() -> close_in ch) (parse_file_from_lexbuf com file p) (Sedlexing.Utf8.from_channel ch)
+		let s = Std.finally (fun() -> close_in ch) Std.input_all ch in
+		parse_file_from_string com file p s
 
 let parse_hook = ref parse_file
 

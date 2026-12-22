@@ -428,7 +428,7 @@ let parse_string ?(offset=0) entry com s p error inlined =
 		in_display_file := false;
 	end;
 	let result = try
-		let code = Sedlexing.Utf8.from_string s in
+		let code = Lexer.lexbuf_from_string s in
 		(* Start at the expression's position instead of lexing a prefix of spaces. *)
 		if offset > 0 then Sedlexing.set_position code {Lexing.pos_fname = ""; pos_lnum = 1; pos_bol = 0; pos_cnum = offset};
 		parse entry com code p.pfile

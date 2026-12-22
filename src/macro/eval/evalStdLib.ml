@@ -2022,7 +2022,7 @@ module StdNativeJson = struct
 	let tryParse = vfun1 (function
 		| VString s when not (String.contains s.sstring '\\') ->
 			begin try
-				let lb = Sedlexing.Utf8.from_string s.sstring in
+				let lb = Lexer.lexbuf_from_string s.sstring in
 				let json = Json.Reader.read_json_with parse_float lb in
 				Json.Reader.skip_space lb;
 				if Sedlexing.next lb = None then convert json else vnull

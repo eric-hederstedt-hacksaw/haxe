@@ -34,6 +34,24 @@ type error_msg =
 
 exception Error of error_msg * pos
 
+(* For ASCII, feed code points straight to sedlex without an option per byte.
+   Keep sedlex's UTF-8 decoding and malformed-input handling for other strings. *)
+let lexbuf_from_string s =
+	let length = String.length s in
+	let rec ascii i =
+		i = length || (s.[i] < '\128' && ascii (i + 1))
+	in
+	if not (ascii 0) then Sedlexing.Utf8.from_string s else
+	let offset = ref 0 in
+	Sedlexing.create (fun buf start len ->
+		let n = min len (length - !offset) in
+		for i = 0 to n - 1 do
+			buf.(start + i) <- Uchar.of_char s.[!offset + i]
+		done;
+		offset := !offset + n;
+		n
+	)
+
 type xml_lexing_context = {
 	open_tag : string;
 	close_tag : string;
