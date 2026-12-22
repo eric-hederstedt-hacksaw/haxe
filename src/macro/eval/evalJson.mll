@@ -4,6 +4,35 @@ open Json
 (* Read unescaped JSON directly from the input bytes. Build the tree before
    registering any eval field names so falling back has no side effects. *)
 exception Fallback
+
+let number decimal lexbuf =
+	let first = lexbuf.Lexing.lex_start_pos in
+	let last = lexbuf.Lexing.lex_curr_pos in
+	let bytes = lexbuf.Lexing.lex_buffer in
+	let negative = Bytes.get bytes first = '-' in
+	let first = if negative then first + 1 else first in
+	(* 16 digits fit in a 63-bit int. With a decimal point we have at
+	   most 15 digits, so both operands are exact and only division rounds. *)
+	if Sys.word_size = 64 && last - first <= 16 then begin
+		let n = ref 0 and scale = ref 0 in
+		for i = first to last - 1 do
+			match Bytes.get bytes i with
+			| '.' -> scale := 1
+			| c ->
+				n := !n * 10 + Char.code c - Char.code '0';
+				scale := !scale * 10
+		done;
+		if decimal then
+			let f = float_of_int !n in
+			JFloat ((if negative then -.f else f) /. float_of_int !scale)
+		else
+			JInt (if negative then - !n else !n)
+	end else
+		let s = Lexing.lexeme lexbuf in
+		if decimal then JFloat (float_of_string s) else
+		match int_of_string_opt s with
+		| Some i -> JInt i
+		| None -> JFloat (float_of_string s)
 }
 
 let space = [' ' '\t' '\r' '\n']
@@ -29,12 +58,9 @@ rule value = parse
 	| "true" { JBool true }
 	| "false" { JBool false }
 	| '"' (scalar* as s) '"' { JString s }
-	| integer as s {
-		match int_of_string_opt s with
-		| Some i -> JInt i
-		| None -> JFloat (float_of_string s)
-	}
-	| (decimal | exponent) as s { JFloat (float_of_string s) }
+	| integer { number false lexbuf }
+	| decimal { number true lexbuf }
+	| exponent as s { JFloat (float_of_string s) }
 	| '[' space* ']' { JArray [] }
 	| '[' { array [value lexbuf] lexbuf }
 	| '{' space* '}' { JObject [] }
