@@ -241,17 +241,24 @@ let captured_vars com e =
 		let used = ref PMap.empty in
 		let assigned = ref PMap.empty in
 		let depth = ref 0 in
+		let has_closure = ref false and has_loop = ref false in
 		let rec collect_vars = function
-		| Block f | Loop f ->
+		| (Block f | Loop f) as scope ->
+			(match scope with Loop _ -> has_loop := true | _ -> ());
 			let old = !vars in
 			f collect_vars;
 			vars := old;
 		| Function f ->
+			has_closure := true;
 			incr depth;
 			f collect_vars;
 			decr depth;
 		| Declare v ->
 			vars := IntMap.add v.v_id !depth !vars;
+		(* Until the first closure, all declarations have the same depth.
+		   Assignments still need to record VAssigned for later captures. *)
+		| Use _ when not !has_closure ->
+			()
 		| Use ({ v_extra = Some({v_params = _ :: _}) })
 		| Assign ({ v_extra = Some({v_params = _ :: _}) }) when com.platform = Cs || (com.platform = Java && not (Common.defined com Define.Jvm)) ->
 			()
@@ -278,15 +285,17 @@ let captured_vars com e =
 					add_var_flag v VAssigned;
 			with Not_found -> ())
 		in
-		local_usage collect_vars e;
+		(match e.eexpr with
+		| TFunction tf -> function_usage collect_vars tf
+		| _ -> local_usage collect_vars e);
 
 		(* mark all capture variables - also used in rename_local_vars at later stage *)
 		PMap.iter (fun _ v -> add_var_flag v VCaptured) !used;
 
-		!assigned
+		!assigned,!has_loop && !has_closure
 	in
-	let captured = all_vars e in
+	let captured,check_loops = all_vars e in
 	match com.config.pf_capture_policy with
 	| CPNone -> e
 	| CPWrapRef -> do_wrap captured e
-	| CPLoopVars -> out_loop e
+	| CPLoopVars -> if check_loops then out_loop e else e

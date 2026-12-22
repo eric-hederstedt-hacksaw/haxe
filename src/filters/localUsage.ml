@@ -40,11 +40,7 @@ let rec local_usage f =
 			(match eo with None -> () | Some e -> loop e);
 			f (Declare v)
 		| TFunction tf ->
-			let cc f =
-				List.iter (fun (v,_) -> f (Declare v)) tf.tf_args;
-				local_usage f tf.tf_expr
-			in
-			f (Function cc)
+			f (Function (fun f -> function_usage f tf))
 		| TBlock l ->
 			f (Block (fun f -> List.iter (local_usage f) l))
 		| TFor (v,it,e) ->
@@ -67,3 +63,7 @@ let rec local_usage f =
 			iter loop e
 	in
 	loop
+
+and function_usage f tf =
+	List.iter (fun (v,_) -> f (Declare v)) tf.tf_args;
+	local_usage f tf.tf_expr
