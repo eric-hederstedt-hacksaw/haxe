@@ -303,10 +303,13 @@ let finalize_typing ctx tctx =
 	com.modules <- modules;
 	t()
 
+let can_reuse_modules ctx =
+	ctx.comm.is_server || ctx.has_next
+
 let filter ctx tctx before_destruction =
 	let t = Timer.timer ["filters"] in
 	DeprecationCheck.run ctx.com;
-	let save_state = ctx.comm.is_server || ctx.has_next in
+	let save_state = can_reuse_modules ctx in
 	run_or_diagnose ctx (fun () -> Filters.run ~save_state tctx ctx.com.main before_destruction);
 	t()
 
@@ -314,6 +317,10 @@ let compile ctx actx =
 	let com = ctx.com in
 	(* Set up display configuration *)
 	DisplayProcessing.process_display_configuration ctx;
+	(* A later display request can use positions from cached modules, even
+	   if the current request is an ordinary compilation. *)
+	com.track_display_positions <- can_reuse_modules ctx || actx.display_arg <> None
+		|| com.display.dms_kind <> DMNone || com.report_mode <> RMNone;
 	let restore = disable_report_mode com in
 	let display_file_dot_path = DisplayProcessing.process_display_file com actx in
 	restore ();

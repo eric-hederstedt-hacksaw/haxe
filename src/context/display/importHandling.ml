@@ -51,15 +51,16 @@ let add_import_position ctx p path =
 		infos.m_import_positions <- PMap.add p (ref false) infos.m_import_positions
 
 let mark_import_position ctx p =
-	try
-		let r = PMap.find p ctx.m.curmod.m_extra.m_display.m_import_positions in
-		r := true
-	with Not_found ->
-		()
+	if ctx.com.track_display_positions then
+		try
+			let r = PMap.find p ctx.m.curmod.m_extra.m_display.m_import_positions in
+			r := true
+		with Not_found ->
+			()
 
 let commit_import ctx path mode p =
 	ctx.m.import_statements <- (path,mode) :: ctx.m.import_statements;
-	if Filename.basename p.pfile <> "import.hx" then add_import_position ctx p path
+	if ctx.com.track_display_positions && Filename.basename p.pfile <> "import.hx" then add_import_position ctx p path
 
 let init_import ctx context_init path mode p =
 	let rec loop acc = function

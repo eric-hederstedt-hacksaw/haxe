@@ -543,8 +543,10 @@ class inline_state ctx ethis params cf f p = object(self)
 		in
 		let e = (if PMap.is_empty subst then e else inline_value e) in
 		let init = match vars with [] -> None | l -> Some l in
-		let md = ctx.curclass.cl_module.m_extra.m_display in
-		md.m_inline_calls <- (cf.cf_name_pos,{p with pmax = p.pmin + String.length cf.cf_name}) :: md.m_inline_calls;
+		if ctx.com.track_display_positions then begin
+			let md = ctx.curclass.cl_module.m_extra.m_display in
+			md.m_inline_calls <- (cf.cf_name_pos,{p with pmax = p.pmin + String.length cf.cf_name}) :: md.m_inline_calls;
+		end;
 		let wrap e =
 			(* we can't mute the type of the expression because it is not correct to do so *)
 			let etype = if has_params then map_type e.etype else e.etype in

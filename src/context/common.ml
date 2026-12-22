@@ -350,6 +350,7 @@ type context = {
 	args : string list;
 	mutable sys_args : string list;
 	mutable display : DisplayTypes.DisplayMode.settings;
+	mutable track_display_positions : bool;
 	mutable debug : bool;
 	mutable verbose : bool;
 	mutable foptimize : bool;
@@ -798,6 +799,7 @@ let create compilation_step cs version args =
 		sys_args = args;
 		debug = false;
 		display = DisplayTypes.DisplayMode.create !Parser.display_mode;
+		track_display_positions = true;
 		verbose = false;
 		foptimize = true;
 		features = Hashtbl.create 0;

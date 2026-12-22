@@ -71,7 +71,11 @@ let check_display_type ctx t path =
 			in
 			display_type ctx t p
 	in
-	add_type_hint();
+	(* Promoting a hint after typing can still force a lazy type. *)
+	begin match t with
+	| TMono _ | TLazy _ -> add_type_hint()
+	| _ -> if ctx.com.track_display_positions then add_type_hint()
+	end;
 	maybe_display_type()
 
 let raise_position_of_type t =
