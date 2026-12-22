@@ -237,7 +237,7 @@ module Reader = struct
 	let float = [%sedlex.regexp? (Opt '-'), positive_int, (frac | exp | (frac, exp))]
 	let hex = [%sedlex.regexp? '0'..'9' | 'a'..'f' | 'A'..'F' ]
 
-	let rec read_json_with parse_float lexbuf =
+	let rec read_json lexbuf =
 		match%sedlex lexbuf with
 		| "true" ->
 			JBool true
@@ -252,7 +252,7 @@ module Reader = struct
 		| '-', positive_int ->
 			make_negative_int lexbuf
 		| float ->
-			parse_float (lexeme lexbuf)
+			JFloat (float_of_string (lexeme lexbuf))
 		| '{' ->
 			let acc = ref [] in
 			begin try
@@ -262,7 +262,7 @@ module Reader = struct
 				skip_space lexbuf;
 				read_colon lexbuf;
 				skip_space lexbuf;
-				acc := (field_name, read_json_with parse_float lexbuf) :: !acc;
+				acc := (field_name, read_json lexbuf) :: !acc;
 				while true do
 					skip_space lexbuf;
 					read_object_sep lexbuf;
@@ -271,7 +271,7 @@ module Reader = struct
 					skip_space lexbuf;
 					read_colon lexbuf;
 					skip_space lexbuf;
-					acc := (field_name, read_json_with parse_float lexbuf) :: !acc;
+					acc := (field_name, read_json lexbuf) :: !acc;
 				done;
 				assert false
 			with Exit ->
@@ -282,19 +282,19 @@ module Reader = struct
 			begin try
 				skip_space lexbuf;
 				read_array_end lexbuf;
-				acc := read_json_with parse_float lexbuf :: !acc;
+				acc := read_json lexbuf :: !acc;
 				while true do
 					skip_space lexbuf;
 					read_array_sep lexbuf;
 					skip_space lexbuf;
-					acc := read_json_with parse_float lexbuf :: !acc;
+					acc := read_json lexbuf :: !acc;
 				done;
 				assert false
 			with Exit ->
 				JArray (List.rev !acc)
 			end
 		| space ->
-			read_json_with parse_float lexbuf
+			read_json lexbuf
 		| eof ->
 			json_error "Unexpected end of input"
 		| _ ->
@@ -398,7 +398,4 @@ module Reader = struct
 		match%sedlex lexbuf with
 		| ':' -> ()
 		| _ -> json_error "Expected ':'"
-
-	let read_json lexbuf =
-		read_json_with (fun s -> JFloat (float_of_string s)) lexbuf
 end

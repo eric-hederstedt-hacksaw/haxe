@@ -1992,16 +1992,6 @@ module StdReflect = struct
 end
 
 module StdNativeJson = struct
-	exception Fallback
-
-	(* JsonParser distinguishes 1e1 (Int) from 1.0e1 (Float) and rejects
-	   exponents on zero. Leave these cases to the Haxe parser. *)
-	let parse_float s =
-		if not (String.contains s '.') ||
-			(s.[if s.[0] = '-' then 1 else 0] = '0' && (String.contains s 'e' || String.contains s 'E'))
-		then raise Fallback;
-		Json.JFloat (float_of_string s)
-
 	let rec convert = function
 		| Json.JNull -> vnull
 		| JBool b -> vbool b
@@ -2022,18 +2012,9 @@ module StdNativeJson = struct
 			) fields;
 			obj
 
-	(* On malformed input or escapes (notably unpaired UTF-16 surrogates),
-	   defer to JsonParser for its exact decoding and diagnostics. *)
 	let tryParse = vfun1 (function
-		| VString s when not (String.contains s.sstring '\\') ->
-			begin try
-				let lb = Lexer.lexbuf_from_string s.sstring in
-				let json = Json.Reader.read_json_with parse_float lb in
-				Json.Reader.skip_space lb;
-				if Sedlexing.next lb = None then convert json else vnull
-			with Fallback | Json.Reader.Json_error _ | Sedlexing.MalFormed | Stack_overflow ->
-				vnull
-			end
+		| VString s ->
+			(try convert (EvalJson.parse s.sstring) with EvalJson.Fallback | Stack_overflow -> vnull)
 		| _ -> vnull
 	)
 end
