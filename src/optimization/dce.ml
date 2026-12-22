@@ -32,12 +32,13 @@ type dce = {
 	full : bool;
 	std_dirs : string list;
 	debug : bool;
-	follow_expr : dce -> texpr -> unit;
+	follow_expr : texpr -> unit;
 	dependent_types : (string list * string,module_type list) Hashtbl.t;
 	mutable curclass : tclass;
 	mutable added_fields : (tclass * tclass_field * bool) list;
 	mutable marked_fields : tclass_field list;
 	mutable marked_maybe_fields : tclass_field list;
+	marked_constructors : tclass array;
 	mutable t_stack : t list;
 	mutable ts_stack : t list;
 	mutable features : (string,(tclass * tclass_field * bool) list) Hashtbl.t;
@@ -135,6 +136,10 @@ let rec keep_field dce cf c is_static =
 
 (* marking *)
 
+(* A physical instance field keeps the entire constructor chain. Remember
+   completed walks for this DCE run only; classes may share a module. *)
+let constructor_slot dce c = c.cl_module.m_id land (Array.length dce.marked_constructors - 1)
+
 let rec check_feature dce s =
 	try
 		let l = Hashtbl.find dce.features s in
@@ -150,34 +155,40 @@ and check_and_add_feature dce s =
 	assert (dce.curclass != null_class);
 	Hashtbl.replace dce.curclass.cl_module.m_extra.m_features s true
 
+and add_field dce c cf stat =
+	if not (Meta.has Meta.Used cf.cf_meta) then begin
+		cf.cf_meta <- (mk_used_meta cf.cf_pos) :: cf.cf_meta;
+		dce.added_fields <- (c,cf,stat) :: dce.added_fields;
+		dce.marked_fields <- cf :: dce.marked_fields;
+		check_feature dce (s_type_path c.cl_path ^ "." ^ cf.cf_name)
+	end
+
 (* mark a field as kept *)
 and mark_field dce c cf stat =
-	let add cf =
-		if not (Meta.has Meta.Used cf.cf_meta) then begin
-			cf.cf_meta <- (mk_used_meta cf.cf_pos) :: cf.cf_meta;
-			dce.added_fields <- (c,cf,stat) :: dce.added_fields;
-			dce.marked_fields <- cf :: dce.marked_fields;
-			check_feature dce (Printf.sprintf "%s.%s" (s_type_path c.cl_path) cf.cf_name);
-		end
-	in
 	if cf.cf_name = "new" then begin
-		let rec loop c =
-			begin match c.cl_constructor with
-				| Some cf -> add cf
+		let slot = constructor_slot dce c in
+		if dce.marked_constructors.(slot) != c then begin
+			let rec loop cl =
+				begin match cl.cl_constructor with
+				| Some cf -> add_field dce c cf stat
 				| None -> ()
-			end;
-			match c.cl_super with
-			| Some(csup,_) -> loop csup
-			| None -> ()
-		in
-		loop c
-	end else begin
-		if not (PMap.mem cf.cf_name (if stat then c.cl_statics else c.cl_fields)) then begin
-			match c.cl_super with
-			| None -> add cf
-			| Some (c,_) -> mark_field dce c cf stat
-		end else
-			add cf;
+				end;
+				match cl.cl_super with
+				| Some(csup,_) -> loop csup
+				| None -> ()
+			in
+			loop c;
+			dce.marked_constructors.(slot) <- c
+		end
+	end else if (stat || dce.marked_constructors.(constructor_slot dce c) == c) && Meta.has Meta.Used cf.cf_meta then
+		()
+	else begin
+		begin match c.cl_super with
+		| Some (csup,_) when not (PMap.mem cf.cf_name (if stat then c.cl_statics else c.cl_fields)) ->
+			mark_field dce csup cf stat
+		| _ ->
+			add_field dce c cf stat
+		end;
 		if not stat && is_physical_field cf then
 			match c.cl_constructor with
 				| None -> ()
@@ -194,7 +205,7 @@ let rec update_marked_class_fields dce c =
 		if Meta.has Meta.MaybeUsed cf.cf_meta then mark_field dce c cf false
 	) c.cl_ordered_fields;
 	(* we always have to keep super classes and implemented interfaces *)
-	(match c.cl_init with None -> () | Some init -> dce.follow_expr dce init);
+	(match c.cl_init with None -> () | Some init -> dce.follow_expr init);
 	List.iter (fun (c,_) -> mark_class dce c) c.cl_implements;
 	(match c.cl_super with None -> () | Some (csup,pl) -> mark_class dce csup);
 	pop()
@@ -205,6 +216,10 @@ and mark_class dce c = if not (Meta.has Meta.Used c.cl_meta) then begin
 	check_feature dce (Printf.sprintf "%s.*" (s_type_path c.cl_path));
 	update_marked_class_fields dce c;
 end
+
+let rec on_stack t = function
+	| [] -> false
+	| t' :: rest -> Type.fast_eq t t' || on_stack t rest
 
 let rec mark_enum dce e = if not (Meta.has Meta.Used e.e_meta) then begin
 	e.e_meta <- (mk_used_meta e.e_pos) :: e.e_meta;
@@ -219,13 +234,20 @@ and mark_abstract dce a = if not (Meta.has Meta.Used a.a_meta) then begin
 end
 
 (* No stack search or push for types with nothing left to mark. *)
-and mark_t dce p t = match t with
-	| TDynamic _ | TAnon _ -> ()
+and mark_t dce p t =
+	(* Look through resolved wrappers for the leaf checks, but keep the
+	   original type on the stack when descending into other types. *)
+	let leaf = match t with
+		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t} when dce.t_stack = [] -> t
+		| _ -> t
+	in
+	match leaf with
+	| TDynamic _ | TAnon _ | TMono {tm_type = None} -> ()
 	| TInst(c,[]) when Meta.has Meta.Used c.cl_meta -> ()
 	| TEnum(e,[]) when Meta.has Meta.Used e.e_meta -> ()
 	| TAbstract(a,[]) when Meta.has Meta.CoreType a.a_meta && not (Meta.has Meta.MultiType a.a_meta) ->
 		mark_abstract dce a
-	| _ when List.exists (fun t2 -> Type.fast_eq t t2) dce.t_stack -> ()
+	| _ when on_stack t dce.t_stack -> ()
 	| _ ->
 		dce.t_stack <- t :: dce.t_stack;
 		begin match follow t with
@@ -302,7 +324,7 @@ let rec to_string dce t = match t with
 	| TInst(c,tl) ->
 		field dce c "toString" false;
 	| TType(tt,tl) ->
-		if not (List.exists (fun t2 -> Type.fast_eq t t2) dce.ts_stack) then begin
+		if not (on_stack t dce.ts_stack) then begin
 			dce.ts_stack <- t :: dce.ts_stack;
 			to_string dce (apply_typedef tt tl)
 		end
@@ -514,10 +536,10 @@ and expr dce e =
 		mark_class dce c;
 		mark_directly_used_class dce c;
 		field dce c "new" false;
-		List.iter (expr dce) el;
+		List.iter dce.follow_expr el;
 		List.iter (mark_t dce e.epos) pl;
 	| TVar (v,e1) ->
-		opt (expr dce) e1;
+		opt dce.follow_expr e1;
 		mark_t dce e.epos v.v_type;
 	| TCast(e, Some mt) ->
 		check_feature dce "typed_cast";
@@ -553,7 +575,7 @@ and expr dce e =
 	| TCall ({eexpr = TField(_, FInstance({cl_path = ([],"Array")}, pl, {cf_name="join"}))} as ef, args) ->
 		List.iter (fun e -> to_string dce e) pl;
 		expr dce ef;
-		List.iter (expr dce) args;
+		List.iter dce.follow_expr args;
 
 	(* keep toString method when the class is argument to Std.string or haxe.Log.trace *)
 	| TCall ({eexpr = TField({eexpr = TTypeExpr (TClassDecl ({cl_path = (["haxe"],"Log")} as c))},FStatic (_,{cf_name="trace"}))} as ef, ((e2 :: el) as args))
@@ -576,10 +598,10 @@ and expr dce e =
 				()
 		end;
 		expr dce ef;
-		List.iter (expr dce) args;
+		List.iter dce.follow_expr args;
 	| TCall ({eexpr = TConst TSuper} as e,el) ->
 		mark_t dce e.epos e.etype;
-		List.iter (expr dce) el;
+		List.iter dce.follow_expr el;
 	| TUnop((Increment | Decrement),_,({eexpr = TArray _} as e1)) ->
 		check_and_add_feature dce "array_write";
 		check_and_add_feature dce "array_read";
@@ -664,7 +686,7 @@ and expr dce e =
 	| TCall(({ eexpr = TField(ef, fa) } as e2), el ) ->
 		mark_t dce e2.epos e2.etype;
 		expr_field dce ef fa true;
-		List.iter (expr dce) el;
+		List.iter dce.follow_expr el;
 	| TField(e,fa) ->
 		expr_field dce e fa false;
 	| TThrow e ->
@@ -675,8 +697,9 @@ and expr dce e =
 			Type.iter loop e
 		in
 		loop e
+	| TConst _ | TLocal _ | TIdent _ | TBreak | TContinue -> ()
 	| _ ->
-		Type.iter (expr dce) e
+		Type.iter dce.follow_expr e
 
 let fix_accessors com =
 	List.iter (fun mt -> match mt with
@@ -771,8 +794,8 @@ let mark dce =
 			List.iter (fun (c,cf,_) ->
 				if not (has_class_flag c CExtern) then begin
 					let pop = push_class dce c in
-					opt (expr dce) cf.cf_expr;
-					List.iter (fun cf -> if cf.cf_expr <> None then opt (expr dce) cf.cf_expr) cf.cf_overloads;
+					opt dce.follow_expr cf.cf_expr;
+					List.iter (fun cf -> opt dce.follow_expr cf.cf_expr) cf.cf_overloads;
 					pop()
 				end
 			) cfl;
@@ -859,16 +882,17 @@ let sweep dce com =
 
 let run com main mode =
 	let full = mode = DceFull in
-	let dce = {
+	let rec dce = {
 		com = com;
 		full = full;
 		dependent_types = Hashtbl.create 0;
 		std_dirs = if full then [] else List.map Path.get_full_path com.std_path;
 		debug = Common.defined com Define.DceDebug;
 		added_fields = [];
-		follow_expr = expr;
+		follow_expr = (fun e -> expr dce e);
 		marked_fields = [];
 		marked_maybe_fields = [];
+		marked_constructors = Array.make 1024 null_class;
 		t_stack = [];
 		ts_stack = [];
 		features = Hashtbl.create 0;
