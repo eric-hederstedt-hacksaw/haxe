@@ -184,7 +184,7 @@ end
 
 module type DataFlowApi = sig
 	type t
-	val flag : BasicBlock.cfg_edge_Flag
+	val flag : BasicBlock.flag
 	val transfer : analyzer_context -> t array -> BasicBlock.t -> texpr -> t
 	val equals : t -> t -> bool                                   (* The equality function *)
 	val bottom : t                                                (* The bottom element of the lattice *)
@@ -231,7 +231,7 @@ module DataFlow (M : DataFlowApi) = struct
 		in
 		let visit_phi bb v el =
 			let el = List.fold_left2 (fun acc e edge ->
-				if has_flag edge M.flag then e :: acc else acc
+				if has_edge_flag edge M.flag then e :: acc else acc
 			) [] el bb.bb_incoming in
 			let el = List.map (transfer bb) el in
 			match el with
@@ -252,7 +252,7 @@ module DataFlow (M : DataFlowApi) = struct
 			| TCall({eexpr = TConst (TString "phi")},el) ->
 				set_lattice_cell v (visit_phi bb v el)
 			| _ ->
-				if List.exists (fun edge -> has_flag edge M.flag) bb.bb_incoming then
+				if has_block_flag bb M.flag then
 					set_lattice_cell v (transfer bb e)
 		in
 		let visit_expression bb cond_branch e =
@@ -319,13 +319,17 @@ module DataFlow (M : DataFlowApi) = struct
 		let rec loop () = match !cfg_work_list,!ssa_work_list with
 			| edge :: edges,_ ->
 				cfg_work_list := edges;
-				if not (has_flag edge M.flag) then begin
-					edge.cfg_flags <- M.flag :: edge.cfg_flags;
-					visit_phis edge.cfg_to;
-					let i = List.fold_left (fun i edge -> i + if has_flag edge M.flag then 1 else 0) 0 edge.cfg_to.bb_incoming in
-					if i = 1 || edge.cfg_to == g.g_root then
-						visit_expressions edge.cfg_to;
-					begin match edge.cfg_to.bb_outgoing with
+				if not (has_edge_flag edge M.flag) then begin
+					let bb = edge.cfg_to in
+					add_edge_flag edge M.flag;
+					visit_phis bb;
+					(* Every new incoming edge updates the phis. Only the first
+					   needs to schedule the block's other expressions. *)
+					if not (has_block_flag bb M.flag) || bb == g.g_root then begin
+						add_block_flag bb M.flag;
+						visit_expressions bb
+					end;
+					begin match bb.bb_outgoing with
 						| [edge] -> add_cfg_edge edge
 						| _ -> ()
 					end
@@ -512,7 +516,7 @@ module ConstPropagation = DataFlow(struct
 				Type.map_expr commit e
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
-			if not (List.exists (fun edge -> has_flag edge FlagExecutable) bb.bb_incoming) then bb.bb_dominator <- ctx.graph.Graph.g_unreachable;
+			if not (has_block_flag bb FlagExecutable) then bb.bb_dominator <- ctx.graph.Graph.g_unreachable;
 			dynarray_map commit bb.bb_el;
 			bb.bb_terminator <- terminator_map commit bb.bb_terminator;
 		);
@@ -680,14 +684,14 @@ module LocalDce = struct
 				Type.iter expr e
 		in
 		let rec mark bb =
-			add_block_flag bb BlockDce;
+			add_block_flag bb FlagDce;
 			DynArray.iter expr bb.bb_el;
 			DynArray.iter expr bb.bb_phi;
 			terminator_iter expr bb.bb_terminator;
 			List.iter (fun edge ->
-				if not (has_flag edge FlagDce) then begin
-					edge.cfg_flags <- FlagDce :: edge.cfg_flags;
-					if not ctx.config.const_propagation || has_flag edge FlagExecutable then
+				if not (has_edge_flag edge FlagDce) then begin
+					add_edge_flag edge FlagDce;
+					if not ctx.config.const_propagation || has_edge_flag edge FlagExecutable then
 						mark edge.cfg_to;
 				end
 			) bb.bb_outgoing
@@ -705,7 +709,7 @@ module LocalDce = struct
 				Type.map_expr sweep e
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
-			if has_block_flag bb BlockDce then begin
+			if has_block_flag bb FlagDce then begin
 				dynarray_map sweep bb.bb_el;
 				bb.bb_terminator <- terminator_map sweep bb.bb_terminator;
 			end
@@ -758,9 +762,10 @@ module Debug = struct
 			| FlagDce -> "dce"
 			| FlagCopyPropagation -> "copy"
 		in
-		let label = label ^ match edge.cfg_flags with
+		let flags = List.filter (has_edge_flag edge) [FlagDce;FlagCopyPropagation;FlagExecutable] in
+		let label = label ^ match flags with
 			| [] -> ""
-			| _ -> Printf.sprintf " [%s]" (String.concat ", " (List.map s_edge_flag edge.cfg_flags))
+			| _ -> Printf.sprintf " [%s]" (String.concat ", " (List.map s_edge_flag flags))
 		in
 		Printf.fprintf ch "n%i -> n%i[label=\"%s\"];\n" edge.cfg_from.bb_id edge.cfg_to.bb_id (s_escape label)
 

@@ -693,7 +693,7 @@ let rec block_to_texpr_el ctx bb =
 		[]
 	else begin
 		let block bb = block_to_texpr ctx bb in
-		let live bb = not ctx.did_optimize || not ctx.config.local_dce || has_block_flag bb BlockDce in
+		let live bb = not ctx.did_optimize || not ctx.config.local_dce || has_block_flag bb FlagDce in
 		let if_live bb = if live bb then Some bb else None in
 		let rec loop bb se =
 			let get_terminator() = match bb.bb_terminator with

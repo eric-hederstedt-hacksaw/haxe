@@ -43,13 +43,11 @@ module BasicBlock = struct
 		| BKUnreachable             (* The unique unreachable block *)
 		| BKCatch of tvar           (* A catch block *)
 
-	type flag_block =
-		| BlockDce
-
-	type cfg_edge_Flag =
-		| FlagExecutable      (* Used by constant propagation to handle live edges *)
-		| FlagDce             (* Used by DCE to keep track of handled edges *)
-		| FlagCopyPropagation (* Used by copy propagation to track handled eges *)
+	(* Each pass marks both the edges it follows and the blocks it reaches. *)
+	type flag =
+		| FlagExecutable
+		| FlagDce
+		| FlagCopyPropagation
 
 	type cfg_edge_kind =
 		| CFGGoto                (* An unconditional branch *)
@@ -62,7 +60,7 @@ module BasicBlock = struct
 		cfg_from : t;                           (* The source block *)
 		cfg_to : t;                             (* The target block *)
 		cfg_kind : cfg_edge_kind;               (* The edge kind *)
-		mutable cfg_flags : cfg_edge_Flag list; (* Edge flags *)
+		mutable cfg_flags : int;                (* Edge flags *)
 	}
 
 	and syntax_edge =
@@ -121,17 +119,20 @@ module BasicBlock = struct
 		| LUEl of int
 		| LUTerm
 
-	let int_of_block_flag (flag : flag_block) =
+	let int_of_flag (flag : flag) =
 		Obj.magic flag
 
-	let add_block_flag bb (flag : flag_block) =
-		bb.bb_flags <- set_flag bb.bb_flags (int_of_block_flag flag)
+	let add_block_flag bb flag =
+		bb.bb_flags <- set_flag bb.bb_flags (int_of_flag flag)
 
-	let remove_block_flag bb (flag : flag_block) =
-		bb.bb_flags <- unset_flag bb.bb_flags (int_of_block_flag flag)
+	let has_block_flag bb flag =
+		has_flag bb.bb_flags (int_of_flag flag)
 
-	let has_block_flag bb (flag : flag_block) =
-		has_flag bb.bb_flags (int_of_block_flag flag)
+	let add_edge_flag edge flag =
+		edge.cfg_flags <- set_flag edge.cfg_flags (int_of_flag flag)
+
+	let has_edge_flag edge flag =
+		has_flag edge.cfg_flags (int_of_flag flag)
 
 	let s_block_kind = function
 		| BKRoot -> "BKRoot"
@@ -151,9 +152,6 @@ module BasicBlock = struct
 		| CFGMaybeThrow -> "CFGMaybeThrow"
 		| CFGCondBranch e -> "CFGCondBranch " ^ (s_expr_pretty false "" false (s_type (print_context())) e)
 		| CFGCondElse -> "CFGCondElse"
-
-	let has_flag edge flag =
-		List.mem flag edge.cfg_flags
 
 	(* expressions *)
 
@@ -183,7 +181,7 @@ module BasicBlock = struct
 
 	let add_cfg_edge bb_from bb_to kind =
 		if bb_from.bb_kind <> BKUnreachable then begin
-			let edge = { cfg_from = bb_from; cfg_to = bb_to; cfg_kind = kind; cfg_flags = [] } in
+			let edge = { cfg_from = bb_from; cfg_to = bb_to; cfg_kind = kind; cfg_flags = 0 } in
 			bb_from.bb_outgoing <- edge :: bb_from.bb_outgoing;
 			bb_to.bb_incoming <- edge :: bb_to.bb_incoming;
 		end
