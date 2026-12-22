@@ -328,11 +328,19 @@ let check_unification ctx e t =
 	end;
 	e
 
-let rec fix_return_dynamic_from_void_function return_is_void =
+let rec fix_return_dynamic_from_void_function uninitialized type_value return_is_void =
 	let rec loop e = match e.eexpr with
+		| TVar(_,None) ->
+			uninitialized := true;
+			e
+		| TField({eexpr = TTypeExpr _},_) ->
+			e
+		| TTypeExpr (TClassDecl _) ->
+			type_value := true;
+			e
 		| TFunction fn ->
 			let is_void = ExtType.is_void (follow fn.tf_type) in
-			let body = fix_return_dynamic_from_void_function is_void fn.tf_expr in
+			let body = fix_return_dynamic_from_void_function uninitialized type_value is_void fn.tf_expr in
 			if body == fn.tf_expr then e else { e with eexpr = TFunction { fn with tf_expr = body } }
 		| TReturn (Some return_expr) when return_is_void && t_dynamic == follow return_expr.etype ->
 			let return_pos = { e.epos with pmax = return_expr.epos.pmin - 1 } in
@@ -704,6 +712,10 @@ let timer_label detailed s =
 	else None
 
 module ForRemap = struct
+	let rec needs_remap_or_lazifier e = match e.eexpr with
+		| TFor _ | TVar({v_kind = VExtractorVariable},Some _) -> true
+		| _ -> check_expr needs_remap_or_lazifier e
+
 	let apply ctx e =
 		let rec loop e = match e.eexpr with
 		| TFor(v,e1,e2) ->
@@ -969,17 +981,28 @@ let run tctx main before_destruction =
 	*)
 	NullSafety.run com new_types;
 	(* PASS 1: general expression filters *)
+	(* Only remapping a loop can introduce new extractors here. *)
+	let remap = ref false in
 	let filters = [
-		"ForRemap",ForRemap.apply tctx;
-		"VarLazifier",VarLazifier.apply com;
+		"ForRemap",(fun e ->
+			remap := ForRemap.needs_remap_or_lazifier e;
+			if !remap then ForRemap.apply tctx e else e);
+		"VarLazifier",(fun e -> if !remap then VarLazifier.apply com e else e);
 		"handle_abstract_casts",AbstractCast.handle_abstract_casts tctx;
 	] in
 	List.iter (run_expression_filters (timer_label detail_times ["expr 0"]) tctx filters) new_types;
+	(* Collect the prerequisites for the next two checks while fixing
+	   returns. Keep the checks in order so diagnostics are unchanged. *)
+	let uninitialized = ref false and type_value = ref false in
+	let fix_returns = fix_return_dynamic_from_void_function uninitialized type_value true in
 	let filters = [
 		"local_statics",LocalStatic.run tctx;
-		"fix_return_dynamic_from_void_function",fix_return_dynamic_from_void_function true;
-		"check_local_vars_init",check_local_vars_init tctx;
-		"check_abstract_as_value",check_abstract_as_value;
+		"fix_return_dynamic_from_void_function",(fun e ->
+			uninitialized := false;
+			type_value := false;
+			fix_returns e);
+		"check_local_vars_init",(fun e -> if !uninitialized then check_local_vars_init tctx e else e);
+		"check_abstract_as_value",(fun e -> if !type_value then check_abstract_as_value e else e);
 		"Tre",if defined com Define.AnalyzerOptimize then Tre.run tctx else (fun e -> e);
 		"reduce_expression",Optimizer.reduce_expression tctx;
 		"inline_constructors",InlineConstructors.inline_constructors tctx;
