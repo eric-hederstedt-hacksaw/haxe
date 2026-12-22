@@ -265,11 +265,18 @@ let rec remove_trailing_slash p =
 
 let flat_path (p,s) =
 	(* Replace _ with _$ in paths to prevent name collisions. *)
-	let escape str = String.concat "_$" (ExtString.String.nsplit str "_") in
-
+	let escape str =
+		if String.contains str '_' then String.concat "_$" (String.split_on_char '_' str)
+		else str
+	in
 	match p with
 	| [] -> escape s
-	| _ -> String.concat "_" (List.map escape p) ^ "_" ^ (escape s)
+	| _ ->
+		let rec parts = function
+			| [] -> [escape s]
+			| part :: rest -> escape part :: parts rest
+		in
+		String.concat "_" (parts p)
 
 open Globals
 

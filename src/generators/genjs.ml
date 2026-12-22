@@ -85,7 +85,7 @@ let dot_path = s_type_path
 
 let s_path ctx = if ctx.js_flatten then Path.flat_path else dot_path
 
-let kwds = Hashtbl.create 0
+let kwds = Hashtbl.create 128
 
 let es3kwds = [
 	"abstract"; "boolean"; "break"; "byte"; "case"; "catch"; "char"; "class"; "const"; "continue";
@@ -114,7 +114,7 @@ let setup_kwds com =
 (* Identifiers Haxe reserves to make the JS output cleaner. These can still be used in untyped code (TLocal),
    but are escaped upon declaration. *)
 let kwds2 =
-	let h = Hashtbl.create 0 in
+	let h = Hashtbl.create 64 in
 	List.iter (fun s -> Hashtbl.add h s ()) [
 		(* https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects *)
 		"Infinity"; "NaN"; "decodeURI"; "decodeURIComponent"; "encodeURI"; "encodeURIComponent";
@@ -137,8 +137,8 @@ let valid_js_ident s =
 		false
 
 let field s = if not (valid_js_ident s) then "[\"" ^ s ^ "\"]" else "." ^ s
-let ident s = if Hashtbl.mem kwds s then "$" ^ s else s
-let check_var_declaration v = if Hashtbl.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
+let ident s = if String.length s >= 2 && Hashtbl.mem kwds s then "$" ^ s else s
+let check_var_declaration v = if String.length v.v_name >= 3 && Hashtbl.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
 
 let anon_field s = if Hashtbl.mem kwds s || not (valid_js_ident s) then "'" ^ s ^ "'" else s
 let static_field ctx c f =
@@ -469,16 +469,14 @@ let var ctx =
 	first expr if needed.
 *)
 let apply_args ?(add_null_context=false) ctx el =
-	if ctx.es_version < 6 then
-		match List.rev el with
-		| [{ eexpr = TUnop (Spread,Ast.Prefix,rest) }] when not add_null_context ->
+	if ctx.es_version < 6 && el <> [] then
+		match (ExtList.List.last el).eexpr with
+		| TUnop (Spread,Ast.Prefix,rest) when not add_null_context && List.tl el = [] ->
 			true,[rest]
-		| { eexpr = TUnop (Spread,Ast.Prefix,rest) } :: args_rev ->
+		| TUnop (Spread,Ast.Prefix,rest) ->
 			(* [arg1, arg2, ..., argN].concat(rest) *)
-			let args =
-				if add_null_context then (null t_dynamic null_pos) :: List.rev args_rev
-				else List.rev args_rev
-			in
+			let args = List.rev (List.tl (List.rev el)) in
+			let args = if add_null_context then null t_dynamic null_pos :: args else args in
 			let arr = mk (TArrayDecl args) t_dynamic null_pos in
 			let concat = mk (TField (arr, FDynamic "concat")) t_dynamic null_pos in
 			true,[mk (TCall (concat, [rest])) t_dynamic null_pos]
@@ -663,7 +661,7 @@ and gen_expr ctx e =
 	| TBinop (op,{ eexpr = TField (x,f) },e2) when is_iterator_field_access f ->
 		gen_value ctx x;
 		spr ctx (field (field_name f));
-		print ctx " %s " (Ast.s_binop op);
+		spr ctx (" " ^ Ast.s_binop op ^ " ");
 		gen_value ctx e2;
 	| TBinop ((OpEq | OpNotEq) as op,{ eexpr = TField (x,(FClosure _ as f)) },{ eexpr = TConst TNull }) ->
 		gen_value ctx x;
@@ -675,7 +673,7 @@ and gen_expr ctx e =
 		spr ctx (field (field_name f))
 	| TBinop (op,e1,e2) ->
 		gen_value ctx e1;
-		print ctx " %s " (Ast.s_binop op);
+		spr ctx (" " ^ Ast.s_binop op ^ " ");
 		gen_value ctx e2;
 	| TField (x,f) when field_name f = "iterator" && is_dynamic_iterator ctx e ->
 		add_feature ctx "use.$iterator";
@@ -795,7 +793,7 @@ and gen_expr ctx e =
 		spr ctx "throw ";
 		gen_value ctx e;
 	| TVar (v,eo) ->
-		spr ctx ((var ctx) ^ " ");
+		spr ctx (if ctx.es_version >= 6 then "let " else "var ");
 		check_var_declaration v;
 		spr ctx (ident v.v_name);
 		begin match eo with
@@ -805,19 +803,20 @@ and gen_expr ctx e =
 				gen_value ctx e
 		end
 	| TNew ({ cl_path = [],"Array" },_,[]) ->
-		print ctx "[]"
+		spr ctx "[]"
 	| TNew (c,_,el) ->
 		let apply,el = apply_args ~add_null_context:true ctx el in
 		(match c.cl_constructor with
 		| Some cf when Meta.has Meta.SelfCall cf.cf_meta -> ()
-		| _ -> print ctx (if apply then "(new" else "new "));
+		| _ -> spr ctx (if apply then "(new" else "new "));
 		let cls = ctx.type_accessor (TClassDecl c) in
 		if apply then begin
 			print ctx "(Function.prototype.bind.apply(%s," cls;
 			concat ctx "," (gen_value ctx) el;
 			print ctx ")))"
 		end else begin
-			print ctx "%s(" cls;
+			spr ctx cls;
+			spr ctx "(";
 			concat ctx "," (gen_value ctx) el;
 			spr ctx ")"
 		end;
