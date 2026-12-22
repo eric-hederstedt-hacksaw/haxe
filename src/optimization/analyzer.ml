@@ -1058,9 +1058,12 @@ module Run = struct
 		end;
 		back_again actx is_real_function
 
-	let rec reduce_control_flow com e =
-		let e = Type.map_expr (reduce_control_flow com) e in
-		Optimizer.reduce_control_flow com e
+	let reduce_control_flow com =
+		let rec loop e = match e.eexpr with
+			| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TBreak | TContinue -> e
+			| _ -> Optimizer.reduce_control_flow com (Type.map_expr loop e)
+		in
+		loop
 
 	let run_on_field com config c cf = match cf.cf_expr with
 		| Some e when not (is_ignored cf.cf_meta) && not (Typecore.is_removable_field com cf) && not (has_class_field_flag cf CfPostProcessed) ->

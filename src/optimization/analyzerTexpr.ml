@@ -1002,6 +1002,32 @@ module Fusion = struct
 end
 
 module Cleanup = struct
+	let rec has_continue e = match e.eexpr with
+		| TContinue -> true
+		| _ -> check_expr has_continue e
+
+	(* A trailing break condition can move outside the body only if it
+	   does not refer to a local declared before it in this block. *)
+	let references_local el condition =
+		let locals = ref IntMap.empty in
+		let rec collect_vars e = match e.eexpr with
+			| TVar(v,e1) ->
+				locals := IntMap.add v.v_id true !locals;
+				Option.may collect_vars e1
+			| _ ->
+				Type.iter collect_vars e
+		in
+		let rec collect_prefix = function
+			| [] | [_] -> ()
+			| e :: el -> collect_vars e; collect_prefix el
+		in
+		let rec references e = match e.eexpr with
+			| TLocal v -> IntMap.mem v.v_id !locals
+			| _ -> check_expr references e
+		in
+		collect_prefix el;
+		not (IntMap.is_empty !locals) && references condition
+
 	let apply com e =
 		let if_or_op e e1 e2 e3 = match (Texpr.skip e1).eexpr,(Texpr.skip e3).eexpr with
 			| TUnop(Not,Prefix,e1),TConst (TBool true) -> optimize_binop {e with eexpr = TBinop(OpBoolOr,e1,e2)} OpBoolOr e1 e2
@@ -1026,23 +1052,11 @@ module Cleanup = struct
 			| TCall({eexpr = TIdent s},_) when is_really_unbound s ->
 				e
 			| TBlock el ->
-				let el = List.map (fun e ->
-					let e = loop e in
-					match e.eexpr with
-					| TIf _ -> {e with etype = com.basic.tvoid}
-					| _ -> e
-				) el in
-				{e with eexpr = TBlock el}
+				let el' = Texpr.map_expr_list block_element el in
+				if el == el' then e else {e with eexpr = TBlock el'}
 			| TWhile(e1,e2,NormalWhile) ->
 				let e1 = loop e1 in
 				let e2 = loop e2 in
-				let rec has_continue e = match e.eexpr with
-					| TContinue ->
-						true
-					| _ ->
-						check_expr has_continue e
-				in
-				let has_continue = has_continue e2 in
 				begin match e2.eexpr with
 					| TBlock ({eexpr = TIf(e1,({eexpr = TBlock[{eexpr = TBreak}]} as eb),None)} :: el2) ->
 						let e1 = Texpr.skip e1 in
@@ -1050,29 +1064,16 @@ module Cleanup = struct
 						{e with eexpr = TWhile(e1,{eb with eexpr = TBlock el2},NormalWhile)}
 					| TBlock el ->
 						let do_while = ref None in
-						let locals = ref IntMap.empty in
-						let rec collect_vars e = match e.eexpr with
-							| TVar(v,e1) ->
-								locals := IntMap.add v.v_id true !locals;
-								Option.may collect_vars e1
-							| _ ->
-								Type.iter collect_vars e
-						in
-						let rec references_local e = match e.eexpr with
-							| TLocal v when IntMap.mem v.v_id !locals -> true
-							| _ -> check_expr references_local e
-						in
-						let rec loop2 el = match el with
-							| [{eexpr = TBreak}] when is_true_expr e1 && not has_continue ->
+						let rec loop2 = function
+							| [{eexpr = TBreak}] when is_true_expr e1 && not (has_continue e2) ->
 								do_while := Some (Texpr.Builder.make_bool com.basic true e1.epos);
 								[]
-							| [{eexpr = TIf(econd,{eexpr = TBlock[{eexpr = TBreak}]},None)}] when is_true_expr e1 && not (references_local econd) && not has_continue ->
+							| [{eexpr = TIf(econd,{eexpr = TBlock[{eexpr = TBreak}]},None)}] when is_true_expr e1 && not (has_continue e2) && not (references_local el econd) ->
 								do_while := Some econd;
 								[]
 							| {eexpr = TBreak | TContinue | TReturn _ | TThrow _} as e :: el ->
 								[e]
 							| e :: el ->
-								collect_vars e;
 								e :: (loop2 el)
 							| [] ->
 								[]
@@ -1100,6 +1101,11 @@ module Cleanup = struct
 				loop e1
 			| _ ->
 				Type.map_expr loop e
+		and block_element e =
+			let e = loop e in
+			match e.eexpr with
+			| TIf _ when e.etype != com.basic.tvoid -> {e with etype = com.basic.tvoid}
+			| _ -> e
 		in
 		loop e
 end
