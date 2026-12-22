@@ -857,6 +857,7 @@ let save_class_state ctx t =
 	match t with
 	| TClassDecl c ->
 		let vars = ref [] in
+		let has_try = ref false in
 		let add v = vars := (v, v.v_type) :: !vars in
 		let rec save_vars e =
 			match e.eexpr with
@@ -866,6 +867,9 @@ let save_class_state ctx t =
 				| TVar (v, e) ->
 					add v;
 					Option.may save_vars e
+				| TTry _ ->
+					has_try := true;
+					iter save_vars e
 				| _ ->
 					iter save_vars e
 		in
@@ -874,7 +878,9 @@ let save_class_state ctx t =
 			f,f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params
 		in
 		let mk_field_restore f =
+			has_try := false;
 			Option.may save_vars f.cf_expr;
+			f.cf_expr_without_try <- if !has_try then None else f.cf_expr;
 			save_field f,f.cf_overloads,List.map save_field f.cf_overloads
 		in
 		let restore (f,name,kind,expr,t,meta,params) =

@@ -214,6 +214,7 @@ and tclass_field = {
 	mutable cf_params : type_params;
 	mutable cf_expr : texpr option;
 	mutable cf_expr_unoptimized : texpr option;
+	mutable cf_expr_without_try : texpr option;
 	mutable cf_overloads : tclass_field list;
 	mutable cf_flags : int;
 }

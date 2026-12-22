@@ -185,6 +185,7 @@ let mk_field name ?(public = true) ?(static = false) t p name_pos = {
 	cf_kind = Var { v_read = AccNormal; v_write = AccNormal };
 	cf_expr = None;
 	cf_expr_unoptimized = None;
+	cf_expr_without_try = None;
 	cf_params = [];
 	cf_overloads = [];
 	cf_flags = (

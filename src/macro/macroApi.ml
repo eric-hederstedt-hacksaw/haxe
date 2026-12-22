@@ -1463,6 +1463,7 @@ let decode_cfield v =
 		cf_params = decode_type_params (field v "params");
 		cf_expr = None;
 		cf_expr_unoptimized = None;
+		cf_expr_without_try = None;
 		cf_overloads = decode_ref (field v "overloads");
 		cf_flags = 0;
 	} in
