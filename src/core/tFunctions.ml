@@ -376,29 +376,31 @@ let apply_params ?stack cparams params t =
 			if rest' == rest then cparams else tp :: rest'
 		| _ -> die "" __LOC__
 	in
-	let cparams = prepare cparams params in
-	let rec loop t =
-		lookup t cparams params
-	and lookup t cparams args =
-		match cparams,args with
+	let rec loop stack cparams params t =
+		lookup stack cparams params t cparams params
+	and lookup stack cparams params t remaining args =
+		match remaining,args with
 		| tp :: rest,arg :: args ->
-			if tp.ttp_type == t then arg else lookup t rest args
-		| _ -> apply t
-	and apply t =
+			if tp.ttp_type == t then arg else lookup stack cparams params t rest args
+		| _ -> apply stack cparams params t
+	and map_params stack cparams params = function
+		| [t] -> [loop stack cparams params t]
+		| tl -> List.map (loop stack cparams params) tl
+	and apply stack cparams params t =
 		match t with
 		| TMono r ->
 			(match r.tm_type with
 			| None -> t
-			| Some t -> loop t)
+			| Some t -> loop stack cparams params t)
 		| TEnum (e,tl) ->
 			(match tl with
 			| [] -> t
-			| _ -> TEnum (e,List.map loop tl))
+			| _ -> TEnum (e,map_params stack cparams params tl))
 		| TType (t2,tl) ->
 			(match tl with
 			| [] -> t
 			| _ ->
-				let new_applied_params = List.map loop tl in
+				let new_applied_params = map_params stack cparams params tl in
 				(match stack with
 				| None -> ()
 				| Some stack ->
@@ -446,12 +448,12 @@ let apply_params ?stack cparams params t =
 		| TAbstract (a,tl) ->
 			(match tl with
 			| [] -> t
-			| _ -> TAbstract (a,List.map loop tl))
+			| _ -> TAbstract (a,map_params stack cparams params tl))
 		| TInst (c,tl) ->
 			(match tl with
 			| [] ->
 				t
-			| [TMono r] ->
+			| [(TMono r as arg)] ->
 				(match r.tm_type with
 				| Some tt when t == tt ->
 					(* for dynamic *)
@@ -459,17 +461,23 @@ let apply_params ?stack cparams params t =
 					let t = TInst (c,[pt]) in
 					(match pt with TMono r -> !monomorph_bind_ref r t | _ -> die "" __LOC__);
 					t
-				| _ -> TInst (c,List.map loop tl))
+				| _ -> TInst (c,[loop stack cparams params arg]))
 			| _ ->
-				TInst (c,List.map loop tl))
+				TInst (c,map_params stack cparams params tl))
 		| TFun (tl,r) ->
-			TFun (List.map (fun (s,o,t) -> s, o, loop t) tl,loop r)
+			let r = loop stack cparams params r in
+			let args = match tl with
+				| [] -> []
+				| [s,o,t] -> [s,o,loop stack cparams params t]
+				| _ -> List.map (fun (s,o,t) -> s,o,loop stack cparams params t) tl
+			in
+			TFun (args,r)
 		| TAnon a ->
-			let fields = PMap.map (fun f -> { f with cf_type = loop f.cf_type }) a.a_fields in
+			let fields = PMap.map (fun f -> { f with cf_type = loop stack cparams params f.cf_type }) a.a_fields in
 			mk_anon ~fields a.a_status
 		| TLazy f ->
 			let ft = lazy_type f in
-			let ft2 = loop ft in
+			let ft2 = loop stack cparams params ft in
 			if ft == ft2 then
 				t
 			else
@@ -477,9 +485,9 @@ let apply_params ?stack cparams params t =
 		| TDynamic None ->
 			t
 		| TDynamic (Some t2) ->
-			TDynamic (Some (loop t2))
+			TDynamic (Some (loop stack cparams params t2))
 	in
-	loop t
+	loop stack (prepare cparams params) params t
 
 let apply_typedef td tl =
 	apply_params td.t_params tl td.t_type
