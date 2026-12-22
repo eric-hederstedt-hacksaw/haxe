@@ -37,6 +37,7 @@ type sourcemap = {
 
 and sourcemap_pos = {
 	file : int;
+	offset : int;
 	line : int;
 	col : int;
 }
@@ -209,13 +210,17 @@ let add_source_mapping smap pos =
 			source
 	in
 
-	let line,col = Lexer.find_line pos.pmin lines in
-	let line = line - 1 in
 	let last = smap.source_last_pos in
-	if last.file <> file || last.line <> line || last.col <> col then begin
-		let pos = {file;line;col} in
-		smap.current_expr <- Some pos;
-		encode_mapping smap pos
+	(* Generated subexpressions often have exactly the enclosing position.
+	   Distinct offsets can still share coordinates after a #line directive. *)
+	if last.file <> file || last.offset <> pos.pmin then begin
+		let line,col = Lexer.find_line pos.pmin lines in
+		let line = line - 1 in
+		if last.file <> file || last.line <> line || last.col <> col then begin
+			let pos = {file;offset = pos.pmin;line;col} in
+			smap.current_expr <- Some pos;
+			encode_mapping smap pos
+		end
 	end
 
 (* Return the enclosing mapping directly instead of allocating a closure to restore it. *)
@@ -1827,7 +1832,7 @@ let alloc_ctx com es_version =
 	let smap =
 		if com.debug || Common.defined com Define.JsSourceMap || Common.defined com Define.SourceMap then
 			Some {
-				source_last_pos = { file = 0; line = 0; col = 0};
+				source_last_pos = { file = 0; offset = -1; line = 0; col = 0};
 				print_comma = false;
 				output_last_col = 0;
 				output_current_col = 0;
