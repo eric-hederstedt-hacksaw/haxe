@@ -186,14 +186,12 @@ end
 module type DataFlowApi = sig
 	type t
 	val flag : BasicBlock.cfg_edge_Flag
-	val transfer : analyzer_context -> BasicBlock.t -> texpr -> t (* The transfer function *)
+	val transfer : analyzer_context -> t array -> BasicBlock.t -> texpr -> t
 	val equals : t -> t -> bool                                   (* The equality function *)
 	val bottom : t                                                (* The bottom element of the lattice *)
 	val top : t                                                   (* The top element of the lattice *)
-	val get_cell : int -> t                                       (* Lattice cell getter *)
-	val set_cell : int -> t -> unit                               (* Lattice cell setter *)
-	val init : analyzer_context -> unit                           (* The initialization function which is called at the start *)
-	val commit : analyzer_context -> unit                         (* The commit function which is called at the end *)
+	val commit : analyzer_context -> t array -> unit
+	val follow_ssa : bool                                         (* Whether transfer depends on other lattice cells *)
 	val conditional : bool                                        (* Whether or not conditional branches are checked *)
 end
 
@@ -201,8 +199,8 @@ end
 	DataFlow provides a framework for data flow analysis. It follows CFG edges from the root of the graph
 	and visits the expressions and SSA-phi expressions of blocks on its way.
 
-	If such an expression assigns to a variable (TVar or TBinop(OpAsssign)), all uses of that variable are
-	checked by following the variable's SSA edges.
+	If transfer reads lattice cells, changes to a variable's cell are propagated to its uses by following
+	the variable's SSA edges.
 
 	A conditional branch edge (CFGCondBranch and CFGCondElse) is only followed if the available information
 	suggests that it might be executable. This causes information from dead branches to not be taken into
@@ -219,8 +217,11 @@ module DataFlow (M : DataFlowApi) = struct
 	let get_ssa_edges_from g v =
 		(get_var_info g v).vi_ssa_edges
 
-	let run ctx =
+	let apply ctx =
 		let g = ctx.graph in
+		(* SSA gives each variable a dense index in this graph. *)
+		let cells = Array.make (DynArray.length g.g_var_infos) M.top in
+		let transfer = M.transfer ctx cells in
 		let ssa_work_list = ref [] in
 		let cfg_work_list = ref g.g_root.bb_outgoing in
 		let add_ssa_edge edge =
@@ -233,7 +234,7 @@ module DataFlow (M : DataFlowApi) = struct
 			let el = List.fold_left2 (fun acc e edge ->
 				if has_flag edge M.flag then e :: acc else acc
 			) [] el bb.bb_incoming in
-			let el = List.map (fun e -> M.transfer ctx bb e) el in
+			let el = List.map (transfer bb) el in
 			match el with
 				| e1 :: el when List.for_all (M.equals e1) el ->
 					e1;
@@ -241,10 +242,11 @@ module DataFlow (M : DataFlowApi) = struct
 					M.bottom;
 		in
 		let set_lattice_cell v e =
-			let e' = M.get_cell v.v_id in
-			M.set_cell v.v_id e;
-			if not (M.equals e e') then
-				List.iter (fun edge -> add_ssa_edge edge) (get_ssa_edges_from g v);
+			let i = var_index v in
+			let e' = cells.(i) in
+			cells.(i) <- e;
+			if M.follow_ssa && not (M.equals e e') then
+				List.iter add_ssa_edge (get_ssa_edges_from g v);
 		in
 		let visit_assignment bb v e =
 			match e.eexpr with
@@ -252,7 +254,7 @@ module DataFlow (M : DataFlowApi) = struct
 				set_lattice_cell v (visit_phi bb v el)
 			| _ ->
 				if List.exists (fun edge -> has_flag edge M.flag) bb.bb_incoming then
-					set_lattice_cell v (M.transfer ctx bb e)
+					set_lattice_cell v (transfer bb e)
 		in
 		let visit_expression bb cond_branch e =
 			match e.eexpr with
@@ -260,7 +262,7 @@ module DataFlow (M : DataFlowApi) = struct
 				visit_assignment bb v e2;
 				false
 			| _ when M.conditional && cond_branch ->
-				let e1 = M.transfer ctx bb e in
+				let e1 = transfer bb e in
 				let edges = if e1 == M.bottom || e1 == M.top then
 					bb.bb_outgoing
 				else begin
@@ -268,7 +270,7 @@ module DataFlow (M : DataFlowApi) = struct
 						| edge :: edges ->
 							begin match edge.cfg_kind with
 							| CFGCondBranch e ->
-								let e = M.transfer ctx bb e in
+								let e = transfer bb e in
 								if M.equals e e1 then
 									loop (edge :: yes) maybe also edges
 								else
@@ -338,12 +340,8 @@ module DataFlow (M : DataFlowApi) = struct
 			| [],[] ->
 				()
 		in
-		loop ()
-
-	let apply ctx =
-		M.init ctx;
-		run ctx;
-		M.commit ctx
+		loop ();
+		M.commit ctx cells
 end
 
 (*
@@ -365,12 +363,11 @@ module ConstPropagation = DataFlow(struct
 		| ModuleType of module_type * Type.t
 
 	let conditional = true
+	let follow_ssa = true
 	let flag = FlagExecutable
 
-	let lattice = Hashtbl.create 0
-
-	let get_cell i = try Hashtbl.find lattice i with Not_found -> Top
-	let set_cell i ct = Hashtbl.replace lattice i ct
+	let get_cell cells v =
+		try cells.(Graph.var_index v) with Not_found -> Top
 
 	let top = Top
 	let bottom = Bottom
@@ -383,7 +380,7 @@ module ConstPropagation = DataFlow(struct
 		| ModuleType(mt1,_),ModuleType (mt2,_) -> mt1 == mt2
 		| _ -> false
 
-	let transfer ctx bb e =
+	let transfer ctx cells bb e =
 		let rec eval bb e =
 			let wrap = function
 				| Const ct -> mk (TConst ct) t_dynamic null_pos
@@ -407,7 +404,7 @@ module ConstPropagation = DataFlow(struct
 				if (follow v.v_type) == t_dynamic || has_var_flag v VCaptured then
 					Bottom
 				else
-					get_cell v.v_id
+					get_cell cells v
 			| TBinop(OpAssign,_,e2) ->
 				eval bb e2
 			| TBinop(op,e1,e2) ->
@@ -481,11 +478,8 @@ module ConstPropagation = DataFlow(struct
 		with Exit ->
 			Bottom
 
-	let init ctx =
-		Hashtbl.clear lattice
-
-	let commit ctx =
-		let inline e i = match get_cell i with
+	let commit ctx cells =
+		let inline e v = match get_cell cells v with
 			| Top | Bottom | EnumValue _ | Null _ ->
 				raise Not_found
 			| Const ct ->
@@ -500,20 +494,20 @@ module ConstPropagation = DataFlow(struct
 		let rec commit e = match e.eexpr with
 			| TLocal v when not (is_special_var v) ->
 				begin try
-					inline e v.v_id
+					inline e v
 				with Not_found ->
 					e
 				end
 			| TBinop((OpAssign | OpAssignOp _ as op),({eexpr = TLocal v} as e1),e2) ->
 				let e2 = try
 					if (has_side_effect e2) then raise Not_found;
-					inline e2 v.v_id
+					inline e2 v
 				with Not_found ->
 					commit e2
 				in
 				{e with eexpr = TBinop(op,e1,e2)}
 			| TVar(v,Some e1) when not (has_side_effect e1) ->
-				let e1 = try inline e1 v.v_id with Not_found -> commit e1 in
+				let e1 = try inline e1 v with Not_found -> commit e1 in
 				{e with eexpr = TVar(v,Some e1)}
 			| _ ->
 				Type.map_expr commit e
@@ -547,11 +541,10 @@ module CopyPropagation = DataFlow(struct
 		| This _ -> "this"
 
 	let conditional = false
+	(* Transfer only inspects the expression. Phi nodes are still revisited
+	   as each incoming control-flow edge is reached. *)
+	let follow_ssa = false
 	let flag = FlagCopyPropagation
-	let lattice = Hashtbl.create 0
-
-	let get_cell i = try Hashtbl.find lattice i with Not_found -> Top
-	let set_cell i ct = Hashtbl.replace lattice i ct
 
 	let top = Top
 	let bottom = Bottom
@@ -563,7 +556,7 @@ module CopyPropagation = DataFlow(struct
 		| This t1,This t2 -> t1 == t2
 		| _ -> false
 
-	let transfer ctx bb e =
+	let transfer ctx _cells bb e =
 		let rec loop e = match e.eexpr with
 			| TLocal v when not (has_var_flag v VCaptured) ->
 				Local v
@@ -576,19 +569,16 @@ module CopyPropagation = DataFlow(struct
 		in
 		loop e
 
-	let init ctx =
-		Hashtbl.clear lattice
-
-	let commit ctx =
+	let commit ctx cells =
 		let rec commit bb e = match e.eexpr with
 			| TLocal v when not (has_var_flag v VCaptured) ->
 				begin try
-					let lat = get_cell v.v_id in
+					let i = var_index v in
 					let leave () =
-						Hashtbl.remove lattice v.v_id;
+						cells.(i) <- Top;
 						raise Not_found
 					in
-					begin match lat with
+					begin match cells.(i) with
 					| Local v' ->
 						if not (type_change_ok ctx.com v'.v_type v.v_type) then leave();
 						let v'' = get_var_origin ctx.graph v' in
@@ -605,7 +595,7 @@ module CopyPropagation = DataFlow(struct
 						if not (type_change_ok ctx.com t v.v_type) then leave();
 						mk (TConst TThis) t e.epos
 					| Top | Bottom ->
-						leave()
+						e
 					end;
 				with Not_found ->
 					e

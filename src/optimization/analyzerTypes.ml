@@ -289,9 +289,13 @@ module Graph = struct
 		v.v_extra <- Some(var_extra [] (Some (mk (TConst (TInt (Int32.of_int i))) t_dynamic null_pos)));
 		vi
 
-	let get_var_info g v = match v.v_extra with
-		| Some({v_expr = Some {eexpr = TConst (TInt i32)}}) -> DynArray.get g.g_var_infos (Int32.to_int i32)
-		| _ ->
+	let var_index v = match v.v_extra with
+		| Some {v_expr = Some {eexpr = TConst (TInt i32)}} -> Int32.to_int i32
+		| _ -> raise Not_found
+
+	let get_var_info g v = match var_index v with
+		| i -> DynArray.get g.g_var_infos i
+		| exception Not_found ->
 			print_endline "Unbound variable, please report this";
 			print_endline (Printer.s_tvar v);
 			create_var_info g g.g_unreachable v
