@@ -131,8 +131,9 @@ type lexer_file = {
 	lfile : string;
 	mutable lline : int;
 	mutable lmaxline : int;
-	mutable llines : (int * int) list;
-	mutable lalines : (int * int) array;
+	mutable llines : int array; (* Interleaved character offsets and logical line numbers *)
+	mutable lcount : int;
+	mutable lcached : int;
 	mutable llast : int;
 	mutable llastindex : int;
 }
@@ -142,8 +143,9 @@ let make_file file =
 		lfile = file;
 		lline = 1;
 		lmaxline = 1;
-		llines = [0,1];
-		lalines = [|0,1|];
+		llines = [|0;1|];
+		lcount = 1;
+		lcached = 1;
 		llast = max_int;
 		llastindex = 0;
 	}
@@ -151,14 +153,23 @@ let make_file file =
 let copy_file source dest =
 	dest.lline <- source.lline;
 	dest.lmaxline <- source.lmaxline;
+	(* Parsing a string can append lines. A snapshot only needs the length
+	   of the existing prefix, which the nested parser never overwrites. *)
 	dest.llines <- source.llines;
-	dest.lalines <- source.lalines;
+	dest.lcount <- source.lcount;
+	dest.lcached <- source.lcached;
 	dest.llast <- source.llast;
 	dest.llastindex <- source.llastindex
 
 let print_file file =
-	let sllines = String.concat ";" (List.map (fun (i1,i2) -> Printf.sprintf "(%i,%i)" i1 i2) file.llines) in
-	let slalines = String.concat ";" (Array.to_list (Array.map (fun (i1,i2) -> Printf.sprintf "(%i,%i)" i1 i2) file.lalines)) in
+	let lines n reverse =
+		String.concat ";" (List.init n (fun i ->
+			let j = 2 * (if reverse then n - i - 1 else i) in
+			Printf.sprintf "(%i,%i)" file.llines.(j) file.llines.(j+1)
+		))
+	in
+	let sllines = lines file.lcount true in
+	let slalines = lines file.lcached false in
 	Printf.sprintf "lfile: %s\nlline: %i\nlmaxline: %i\nllines: [%s]\nlalines: [%s]\nllast: %i\nllastindex: %i" file.lfile file.lline file.lmaxline sllines slalines file.llast file.llastindex
 
 let cur = ref (make_file "")
@@ -252,37 +263,50 @@ let reinit file =
 let restore c =
 	cur := c
 
+let add_line f offset =
+	let i = 2 * f.lcount in
+	if i = Array.length f.llines then begin
+		let lines = Array.make (max 16 (i * 2)) 0 in
+		Array.blit f.llines 0 lines 0 i;
+		f.llines <- lines
+	end;
+	f.lline <- f.lline + 1;
+	f.llines.(i) <- offset;
+	f.llines.(i+1) <- f.lline;
+	f.lcount <- f.lcount + 1
+
 let newline lexbuf =
-	let cur = !cur in
-	cur.lline <- cur.lline + 1;
-	cur.llines <- (lexeme_end lexbuf,cur.lline) :: cur.llines
+	add_line !cur (lexeme_end lexbuf)
 
 let find_line p f =
-	(* rebuild cache if we have a new line *)
+	(* A #line directive can change the logical line independently of the
+	   number of entries. Keep the same cache invalidation rule. *)
 	if f.lmaxline <> f.lline then begin
 		f.lmaxline <- f.lline;
-		f.lalines <- Array.of_list (List.rev f.llines);
+		f.lcached <- f.lcount;
 		f.llast <- max_int;
 		f.llastindex <- 0;
 	end;
+	let lines = f.llines in
 	let rec loop min max =
 		let med = (min + max) lsr 1 in
-		let lp, line = Array.unsafe_get f.lalines med in
+		let lp = Array.unsafe_get lines (2 * med) in
 		if med = min then begin
 			f.llast <- p;
 			f.llastindex <- med;
-			line, p - lp
+			Array.unsafe_get lines (2 * med + 1), p - lp
 		end else if lp > p then
 			loop min med
 		else
 			loop med max
 	in
 	if p >= f.llast then begin
-		let lp, line = Array.unsafe_get f.lalines f.llastindex in
-		let lp2 = if f.llastindex = Array.length f.lalines - 1 then max_int else fst(Array.unsafe_get f.lalines (f.llastindex + 1)) in
-		if p >= lp && p < lp2 then line, p - lp else loop 0 (Array.length f.lalines)
+		let i = 2 * f.llastindex in
+		let lp = Array.unsafe_get lines i in
+		let lp2 = if f.llastindex = f.lcached - 1 then max_int else Array.unsafe_get lines (i + 2) in
+		if p >= lp && p < lp2 then Array.unsafe_get lines (i + 1), p - lp else loop 0 f.lcached
 	end else
-		loop 0 (Array.length f.lalines)
+		loop 0 f.lcached
 
 (* resolve a position within a non-haxe file by counting newlines *)
 let resolve_pos file =
@@ -290,8 +314,7 @@ let resolve_pos file =
 	let f = make_file file in
 	let rec loop p =
 		let inc i () =
-			f.lline <- f.lline + 1;
-			f.llines <- (p + i,f.lline) :: f.llines;
+			add_line f (p + i);
 			i
 		in
 		let i = match input_char ch with
