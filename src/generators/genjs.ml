@@ -180,7 +180,11 @@ let rec write_vlq buf vlq =
 	if next > 0 then write_vlq buf next
 
 let base64_vlq buf number =
-	write_vlq buf (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
+	let vlq = if number < 0 then ((-number) lsl 1) + 1 else number lsl 1 in
+	if vlq land 31 = vlq then
+		Rbuffer.add_char buf base64_digits.[vlq]
+	else
+		write_vlq buf vlq
 
 let encode_mapping smap pos =
 	if smap.print_comma then
@@ -446,7 +450,17 @@ let is_dynamic_iterator ctx e =
 let gen_constant ctx p = function
 	| TInt i -> spr ctx (Int32.to_string i)
 	| TFloat s -> spr ctx s
-	| TString s -> spr ctx "\""; spr ctx (StringHelper.s_escape s); spr ctx "\""
+	| TString s ->
+		(* Escaping has already removed all line breaks. *)
+		let s = StringHelper.s_escape s in
+		ctx.separator <- false;
+		Rbuffer.add_char ctx.buf '"';
+		Rbuffer.add_string ctx.buf s;
+		Rbuffer.add_char ctx.buf '"';
+		begin match ctx.smap with
+		| None -> ()
+		| Some smap -> smap.output_current_col <- smap.output_current_col + String.length s + 2
+		end
 	| TBool b -> spr ctx (if b then "true" else "false")
 	| TNull -> spr ctx "null"
 	| TThis -> spr ctx (this ctx)
@@ -652,7 +666,12 @@ and add_objectdecl_parens e =
 
 and gen_expr ctx e =
 	let mapping = add_mapping ctx e in
-	(match e.eexpr with
+	gen_expr_body ctx e;
+	restore_mapping ctx mapping
+
+(* gen_value already established the mapping for an ordinary expression. *)
+and gen_expr_body ctx e =
+	match e.eexpr with
 	| TConst c -> gen_constant ctx e.epos c
 	| TLocal v -> spr ctx (ident v.v_name)
 	(*| TArray (e1,{ eexpr = TConst (TString s) }) when valid_js_ident s && (match e1.eexpr with TConst (TInt _|TFloat _) -> false | _ -> true) ->
@@ -949,8 +968,6 @@ and gen_expr ctx e =
 		spr ctx ")"
 	| TIdent s ->
 		spr ctx s
-	);
-	restore_mapping ctx mapping
 
 and gen_function ?(keyword="function") ctx f pos =
 	let old = ctx.in_value, ctx.in_loop in
@@ -990,7 +1007,10 @@ and gen_function ?(keyword="function") ctx f pos =
 		| _ ->
 			f, mk_non_rest_arg_names f.tf_args
 	in
-	print ctx "%s(%s) " keyword (String.concat "," args);
+	spr ctx keyword;
+	spr ctx "(";
+	spr ctx (String.concat "," args);
+	spr ctx ") ";
 	gen_expr ctx (fun_block ctx f pos);
 	ctx.in_value <- fst old;
 	ctx.in_loop <- snd old;
@@ -1016,36 +1036,33 @@ and gen_block_element ?(newline_after=false) ?(keep_blocks=false) ctx e =
 		gen_expr ctx e;
 		if newline_after then newline ctx
 
+and assign_value ctx e =
+	let v = match ctx.in_value with None -> die "" __LOC__ | Some v -> v in
+	mk (TBinop (Ast.OpAssign,mk (TLocal v) t_dynamic e.epos,e)) e.etype e.epos
+
+and open_value ctx pos =
+	let old_value = ctx.in_value and old_loop = ctx.in_loop in
+	let r = alloc_var VGenerated "$r" t_dynamic pos in
+	ctx.in_value <- Some r;
+	ctx.in_loop <- false;
+	spr ctx "(function($this) {";
+	let b = open_block ctx in
+	newline ctx;
+	spr ctx "var $r";
+	newline ctx;
+	(fun() ->
+		newline ctx;
+		spr ctx "return $r";
+		b();
+		newline ctx;
+		spr ctx "}";
+		ctx.in_value <- old_value;
+		ctx.in_loop <- old_loop;
+		print ctx "(%s))" (this ctx)
+	)
+
 and gen_value ctx e =
 	let mapping = add_mapping ctx e in
-	let assign e =
-		mk (TBinop (Ast.OpAssign,
-			mk (TLocal (match ctx.in_value with None -> die "" __LOC__ | Some v -> v)) t_dynamic e.epos,
-			e
-		)) e.etype e.epos
-	in
-	let value() =
-		let old = ctx.in_value, ctx.in_loop in
-		let r = alloc_var VGenerated "$r" t_dynamic e.epos in
-		ctx.in_value <- Some r;
-		ctx.in_loop <- false;
-		spr ctx "(function($this) ";
-		spr ctx "{";
-		let b = open_block ctx in
-		newline ctx;
-		spr ctx "var $r";
-		newline ctx;
-		(fun() ->
-			newline ctx;
-			spr ctx "return $r";
-			b();
-			newline ctx;
-			spr ctx "}";
-			ctx.in_value <- fst old;
-			ctx.in_loop <- snd old;
-			print ctx "(%s))" (this ctx)
-		)
-	in
 	(match e.eexpr with
 	| TConst _
 	| TLocal _
@@ -1062,7 +1079,7 @@ and gen_value ctx e =
 	| TUnop _
 	| TFunction _
 	| TIdent _ ->
-		gen_expr ctx e
+		gen_expr_body ctx e
 	| TMeta (_,e1) ->
 		gen_value ctx e1
 	| TCall (e,el) ->
@@ -1084,18 +1101,18 @@ and gen_value ctx e =
 	| TWhile _
 	| TThrow _ ->
 		(* value is discarded anyway *)
-		let v = value() in
+		let v = open_value ctx e.epos in
 		gen_expr ctx e;
 		v()
 	| TBlock [e] ->
 		gen_value ctx e
 	| TBlock el ->
-		let v = value() in
+		let v = open_value ctx e.epos in
 		let rec loop = function
 			| [] ->
 				spr ctx "return null";
 			| [e] ->
-				gen_expr ctx (assign e);
+				gen_expr ctx (assign_value ctx e);
 			| e :: l ->
 				gen_expr ctx e;
 				newline ctx;
@@ -1118,17 +1135,17 @@ and gen_value ctx e =
 		| None -> spr ctx "null"
 		| Some e -> gen_value ctx e);
 	| TSwitch (cond,cases,def) ->
-		let v = value() in
+		let v = open_value ctx e.epos in
 		gen_expr ctx (mk (TSwitch (cond,
-			List.map (fun (e1,e2) -> (e1,assign e2)) cases,
-			match def with None -> None | Some e -> Some (assign e)
+			List.map (fun (e1,e2) -> (e1,assign_value ctx e2)) cases,
+			match def with None -> None | Some e -> Some (assign_value ctx e)
 		)) e.etype e.epos);
 		v()
 	| TTry (b,catchs) ->
-		let v = value() in
+		let v = open_value ctx e.epos in
 		let block e = mk (TBlock [e]) e.etype e.epos in
-		gen_expr ctx (mk (TTry (block (assign b),
-			List.map (fun (v,e) -> v, block (assign e)) catchs
+		gen_expr ctx (mk (TTry (block (assign_value ctx b),
+			List.map (fun (v,e) -> v, block (assign_value ctx e)) catchs
 		)) e.etype e.epos);
 		v());
 	restore_mapping ctx mapping
