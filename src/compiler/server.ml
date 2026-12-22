@@ -1093,7 +1093,7 @@ and init_wait_socket host port =
 					failwith "Aborting inactive connection"
 				else begin
 					ServerMessage.socket_message "Waiting for data...";
-					ignore(Unix.select [] [] [] 0.05); (* wait a bit *)
+					ignore(Unix.select [sin] [] [] 0.05);
 					read_loop (count + 1);
 				end
 		in
