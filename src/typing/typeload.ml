@@ -115,20 +115,26 @@ with Error((Module_not_found _ | Type_not_found _),p2,_) when p = p2 ->
 (** since load_type_def and load_instance are used in PASS2, they should not access the structure of a type **)
 
 let find_type_in_current_module_context ctx pack name =
-	let no_pack = pack = [] in
-	let path_matches t2 =
-		let tp = t_path t2 in
-		(* see also https://github.com/HaxeFoundation/haxe/issues/9150 *)
-		tp = (pack,name) || (no_pack && snd tp = name)
+	(* Check the name first. Only qualified references need to compare
+	   packages, including references to imported subtypes (issue #9150). *)
+	let path_matches t =
+		let pack',name' = t_path t in
+		name' = name && (pack = [] || pack' = pack)
 	in
-	try
-		(* Check the types in our own module *)
-		List.find path_matches ctx.m.curmod.m_types
-	with Not_found ->
-		(* Check the local imports *)
-		let t,pi = List.find (fun (t2,pi) -> path_matches t2) ctx.m.module_imports in
-		ImportHandling.mark_import_position ctx pi;
-		t
+	let rec find_import = function
+		| [] -> raise Not_found
+		| (t,p) :: tl ->
+			if path_matches t then begin
+				ImportHandling.mark_import_position ctx p;
+				t
+			end else
+				find_import tl
+	in
+	let rec find_local = function
+		| [] -> find_import ctx.m.module_imports
+		| t :: tl -> if path_matches t then t else find_local tl
+	in
+	find_local ctx.m.curmod.m_types
 
 let find_in_wildcard_imports ctx mname p f =
 	let rec loop l =
