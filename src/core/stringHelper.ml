@@ -36,11 +36,30 @@ let check_uppercase x =
 	else if not (starts_uppercase_identifier x) then
 		failwith "Class name must start with an uppercase letter"
 
-let rec next_escape s len i =
+let rec find_escape s len i =
 	if i = len then i else
 	match s.[i] with
 	| '\000'..'\031' | '"' | '\\' -> i
-	| _ -> next_escape s len (i + 1)
+	| _ -> find_escape s len (i + 1)
+
+(* Subtraction sets a high bit for bytes below 32 or equal to quote or
+   backslash (zero after xor). Only test ASCII lanes. A borrow can flag
+   another byte in the same word, so locate the exact escape bytewise. *)
+let rec next_escape s len i =
+	if i + 8 > len then find_escape s len i else
+	let open Int64 in
+	let w = Bytes.get_int64_ne (Bytes.unsafe_of_string s) i in
+	let control = sub w 0x2020202020202020L in
+	let quote = sub (logxor w 0x2222222222222222L) 0x0101010101010101L in
+	let slash = sub (logxor w 0x5C5C5C5C5C5C5C5CL) 0x0101010101010101L in
+	let ascii = logand (lognot w) 0x8080808080808080L in
+	if logand ascii (logor control (logor quote slash)) = 0L then
+		next_escape s len (i + 8)
+	else
+		find_escape s len i
+
+let add_escape b c =
+	Buffer.add_uint16_le b (Char.code '\\' lor (Char.code c lsl 8))
 
 (* Copy unescaped spans at once. The last source-map chunk can be shorter
    than its backing string, so only scan up to len. *)
@@ -48,11 +67,10 @@ let rec add_escaped_from hex b s len start i =
 	if i > start then Buffer.add_substring b s start (i - start);
 	if i < len then begin
 		begin match s.[i] with
-		| '\n' -> Buffer.add_string b "\\n"
-		| '\t' -> Buffer.add_string b "\\t"
-		| '\r' -> Buffer.add_string b "\\r"
-		| '"' -> Buffer.add_string b "\\\""
-		| '\\' -> Buffer.add_string b "\\\\"
+		| '\n' -> add_escape b 'n'
+		| '\t' -> add_escape b 't'
+		| '\r' -> add_escape b 'r'
+		| ('"' | '\\') as c -> add_escape b c
 		| c when hex -> Buffer.add_string b (Printf.sprintf "\\x%.2X" (int_of_char c))
 		| c -> Buffer.add_char b c
 		end;
