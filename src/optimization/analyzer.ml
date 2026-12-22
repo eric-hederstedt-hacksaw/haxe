@@ -54,7 +54,7 @@ module Ssa = struct
 		let e_phi = mk (TConst (TString "phi")) t_dynamic p in
 		let ec = mk (TCall(e_phi,el)) t_dynamic p in
 		let e = mk (TBinop(OpAssign,ev,ec)) t_dynamic p in
-		DynArray.add bb.bb_phi e
+		add_phi_expr bb e
 
 	let insert_phi ctx =
 		DynArray.iteri (fun i vi ->
@@ -166,8 +166,10 @@ module Ssa = struct
 		in
 		let update = update_phi g in
 		iter_dom_tree g (fun bb ->
-			dynarray_mapi (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
-			dynarray_mapi (fun i e -> rename_expr bb (LUEl i) e) bb.bb_el;
+			if not (DynArray.empty bb.bb_phi) then
+				dynarray_mapi (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
+			if not (DynArray.empty bb.bb_el) then
+				dynarray_mapi (fun i e -> rename_expr bb (LUEl i) e) bb.bb_el;
 			bb.bb_terminator <- terminator_map (rename_expr bb LUTerm) bb.bb_terminator;
 			List.iter update bb.bb_outgoing
 		)

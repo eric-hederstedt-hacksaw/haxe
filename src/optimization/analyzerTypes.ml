@@ -96,8 +96,8 @@ module BasicBlock = struct
 		mutable bb_closed : bool;             (* Whether or not the block has been closed *)
 		mutable bb_flags : int;
 		(* elements *)
-		bb_el : texpr DynArray.t;             (* The block expressions *)
-		bb_phi : texpr DynArray.t;            (* SSA-phi expressions *)
+		mutable bb_el : texpr DynArray.t;     (* The block expressions *)
+		mutable bb_phi : texpr DynArray.t;    (* SSA-phi expressions *)
 		mutable bb_phi_visit : int;           (* Last variable index considered for phi insertion *)
 		mutable bb_terminator : terminator_kind;
 		(* relations *)
@@ -155,8 +155,17 @@ module BasicBlock = struct
 
 	(* expressions *)
 
+	(* Most blocks have no phis and many consist only of a terminator.
+	   Keep the empty array read-only; only these two functions append. *)
+	let empty_exprs : texpr DynArray.t = DynArray.create()
+
 	let add_texpr bb e =
+		if bb.bb_el == empty_exprs then bb.bb_el <- DynArray.make 4;
 		DynArray.add bb.bb_el e
+
+	let add_phi_expr bb e =
+		if bb.bb_phi == empty_exprs then bb.bb_phi <- DynArray.make 2;
+		DynArray.add bb.bb_phi e
 
 	let get_texpr bb luk = match luk with
 		| LUPhi i ->
@@ -194,8 +203,8 @@ module BasicBlock = struct
 			bb_pos = p;
 			bb_closed = false;
 			bb_flags = 0;
-			bb_el = DynArray.create();
-			bb_phi = DynArray.create();
+			bb_el = empty_exprs;
+			bb_phi = empty_exprs;
 			bb_phi_visit = -1;
 			bb_terminator = TermNone;
 			bb_outgoing = [];
@@ -373,7 +382,7 @@ module Graph = struct
 			g_unreachable = bb_unreachable;
 			g_functions = Hashtbl.create 0;
 			g_nodes = [bb_root];
-			g_var_infos = DynArray.create();
+			g_var_infos = DynArray.make 8;
 			g_loops = IntMap.empty;
 		}
 
@@ -408,7 +417,7 @@ module Graph = struct
 	(* Infers the immediate dominators for all reachable blocks. This function can be run multiple times
 	   in case an update is necessary. *)
 	let infer_immediate_dominators g =
-		let nodes = DynArray.create () in
+		let nodes = DynArray.make 8 in
 		let get_info bb = DynArray.get nodes bb.bb_dfs in
 		let rec loop bb_parent bb =
 			bb.bb_dominated <- [];
