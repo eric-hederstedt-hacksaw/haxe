@@ -144,8 +144,46 @@ let encode_obj l =
 		oproto = OProto proto;
 	}
 
+(* Macro API objects repeatedly use the same fields in the same order. Cache
+   the permutation produced by get_object_prototype, never the field values. *)
+let rec register_fields h = function
+	| [] -> h
+	| (name,_) :: l -> register_fields (h * 31 + hash name) l
+
+let rec same_fields names i = function
+	| [] -> i = Array.length names
+	| (name,_) :: l -> i < Array.length names && names.(i) = name && same_fields names (i + 1) l
+
+let create_shape ctx key l =
+	let indexed = List.mapi (fun i (name,_) -> hash name,i) l in
+	let proto,sorted = ctx.get_object_prototype ctx indexed in
+	let names = Array.of_list (List.map fst l) in
+	let slots = Array.make (Array.length names) 0 in
+	List.iteri (fun slot (_,i) -> slots.(i) <- slot) sorted;
+	ctx.object_shapes.(key) <- Some {
+		shape_names = names;
+		shape_slots = slots;
+		shape_path = proto.ppath;
+		shape_name = rev_hash proto.ppath;
+	};
+	proto,slots
+
 let encode_obj_s l =
-	encode_obj (List.map (fun (s,v) -> (hash s),v) l)
+	let ctx = get_ctx() in
+	let cache = ctx.object_shapes in
+	let key = register_fields 0 l land (Array.length cache - 1) in
+	let proto,slots = match cache.(key) with
+		| Some shape when same_fields shape.shape_names 0 l ->
+			(* Look up the current prototype and preserve reverse name registration. *)
+			begin match IntMap.find shape.shape_path ctx.instance_prototypes with
+			| proto -> ignore (hash shape.shape_name); proto,shape.shape_slots
+			| exception Not_found -> create_shape ctx key l
+			end
+		| _ -> create_shape ctx key l
+	in
+	let fields = Array.make (Array.length slots) vnull in
+	List.iteri (fun i (_,v) -> fields.(slots.(i)) <- v) l;
+	vobject {ofields = fields; oproto = OProto proto}
 
 (* Enum values *)
 

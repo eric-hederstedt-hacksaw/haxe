@@ -117,6 +117,7 @@ let create com api is_macro =
 		vector_prototype = fake_proto key_eval_Vector;
 		static_prototypes = new static_prototypes;
 		instance_prototypes = IntMap.empty;
+		object_shapes = Array.make 256 None;
 		constructors = IntMap.empty;
 		file_keys = com.file_keys;
 		get_object_prototype = get_object_prototype;

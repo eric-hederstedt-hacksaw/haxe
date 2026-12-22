@@ -234,6 +234,13 @@ type exception_mode =
 	| CatchUncaught
 	| CatchNone
 
+type object_shape = {
+	shape_names : string array;
+	shape_slots : int array;
+	shape_path : int;
+	shape_name : string;
+}
+
 type debug_connection = {
 	bp_stop : debug -> unit;
 	exc_stop : debug -> value -> pos -> unit;
@@ -277,6 +284,7 @@ and context = {
 	mutable string_prototype : vprototype;
 	mutable vector_prototype : vprototype;
 	mutable instance_prototypes : vprototype IntMap.t;
+	object_shapes : object_shape option array;
 	mutable static_prototypes : static_prototypes;
 	mutable constructors : value Lazy.t IntMap.t;
 	file_keys : Common.file_keys;
