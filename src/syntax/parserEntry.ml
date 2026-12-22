@@ -227,7 +227,7 @@ let parse entry ctx code file =
 	let mstack = ref [] in
 	last_doc := None;
 	in_macro := Define.defined ctx Define.Macro;
-	if Sedlexing.lexeme_end code = 0 then Lexer.skip_header code;
+	if Lexer.Sedlexing.lexeme_end code = 0 then Lexer.skip_header code;
 
 	let sharp_error s p =
 		let line = StringError.string_error ("#" ^ s) ["#if";"#elseif";"#else";"#end";"#error";"#line"] "Unknown token" in
@@ -428,9 +428,8 @@ let parse_string ?(offset=0) entry com s p error inlined =
 		in_display_file := false;
 	end;
 	let result = try
-		let code = Lexer.lexbuf_from_string s in
 		(* Start at the expression's position instead of lexing a prefix of spaces. *)
-		if offset > 0 then Sedlexing.set_position code {Lexing.pos_fname = ""; pos_lnum = 1; pos_bol = 0; pos_cnum = offset};
+		let code = Lexer.lexbuf_from_string ~offset s in
 		parse entry com code p.pfile
 	with Error (e,pe) ->
 		restore();

@@ -192,7 +192,7 @@ let compare s1 s2 = Stdlib.compare s1 s2
 
 exception Malformed_code
 
-let validate s =
+let validate_internal strict s =
   let rec trail c i a =
     if c = 0 then a else
     if i >= String.length s then raise Malformed_code else
@@ -208,11 +208,14 @@ let validate s =
       if trail 1 (i + 1) (n - 0xc0) < 0x80 then raise Malformed_code else
       main (i + 2)
     else if n <= 0xef then
-      if trail 2 (i + 1) (n - 0xe0) < 0x800 then raise Malformed_code else
+      let u = trail 2 (i + 1) (n - 0xe0) in
+      if u < 0x800 || (strict && not (Uchar.is_valid u)) then raise Malformed_code else
       main (i + 3)
     else if n <= 0xf7 then
-      if trail 3 (i + 1) (n - 0xf0) < 0x10000 then raise Malformed_code else
+      let u = trail 3 (i + 1) (n - 0xf0) in
+      if u < 0x10000 || (strict && not (Uchar.is_valid u)) then raise Malformed_code else
       main (i + 4)
+    else if strict then raise Malformed_code
     else if n <= 0xfb then
       if trail 4 (i + 1) (n - 0xf8) < 0x200000 then raise Malformed_code else
       main (i + 5)
@@ -222,6 +225,11 @@ let validate s =
       main (i + 6)
     else raise Malformed_code in
   main (skip_ascii_blocks s 0)
+
+let validate s = validate_internal false s
+
+let is_valid_unicode s =
+  try validate_internal true s; true with Malformed_code -> false
 
 module Buf =
   struct

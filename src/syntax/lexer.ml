@@ -17,8 +17,6 @@
 	Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  *)
 
-open Sedlexing
-open Sedlexing.Utf8
 open Ast
 open Globals
 
@@ -34,23 +32,82 @@ type error_msg =
 
 exception Error of error_msg * pos
 
-(* For ASCII, feed code points straight to sedlex without an option per byte.
-   Keep sedlex's UTF-8 decoding and malformed-input handling for other strings. *)
-let lexbuf_from_string s =
-	let length = String.length s in
-	let rec ascii i =
-		i = length || (s.[i] < '\128' && ascii (i + 1))
-	in
-	if not (ascii 0) then Sedlexing.Utf8.from_string s else
-	let offset = ref 0 in
-	Sedlexing.create (fun buf start len ->
-		let n = min len (length - !offset) in
-		for i = 0 to n - 1 do
-			buf.(start + i) <- Uchar.of_char s.[!offset + i]
-		done;
-		offset := !offset + n;
-		n
-	)
+(* Let sedlex's generated automata read the source string directly. Keep byte
+   offsets for slicing and code point positions for Haxe. For malformed input,
+   keep sedlex's lazy decoding so errors occur at exactly the same point. *)
+module Sedlexing = struct
+	open Extlib_leftovers
+
+	type lexbuf =
+		| Source of {
+			text : string;
+			mutable byte : int;
+			mutable pos : int;
+			mutable start_byte : int;
+			mutable start : int;
+			mutable marked_byte : int;
+			mutable marked : int;
+			mutable action : int;
+		}
+		| Fallback of Sedlexing.lexbuf
+
+	let from_string ?(offset=0) s =
+		if UTF8.is_valid_unicode s then
+			Source {text = s; byte = 0; pos = max 0 offset; start_byte = 0; start = 0; marked_byte = 0; marked = 0; action = -1}
+		else begin
+			let buf = Sedlexing.Utf8.from_string s in
+			if offset > 0 then Sedlexing.set_position buf {Lexing.pos_fname = ""; pos_lnum = 1; pos_bol = 0; pos_cnum = offset};
+			Fallback buf
+		end
+
+	let mark buf action = match buf with
+		| Source b -> b.marked_byte <- b.byte; b.marked <- b.pos; b.action <- action
+		| Fallback b -> Sedlexing.mark b action
+
+	let start buf = match buf with
+		| Source b -> b.start_byte <- b.byte; b.start <- b.pos; mark buf (-1)
+		| Fallback b -> Sedlexing.start b
+
+	let backtrack = function
+		| Source b -> b.byte <- b.marked_byte; b.pos <- b.marked; b.action
+		| Fallback b -> Sedlexing.backtrack b
+
+	let __private__next_int = function
+		| Source b ->
+			let i = b.byte in
+			if i = String.length b.text then -1 else begin
+				b.pos <- b.pos + 1;
+				let c = b.text.[i] in
+				if c < '\128' then begin
+					b.byte <- i + 1;
+					Char.code c
+				end else begin
+					b.byte <- UTF8.next b.text i;
+					UCharExt.int_of_uchar (UTF8.look b.text i)
+				end
+			end
+		| Fallback b -> match Sedlexing.next b with None -> -1 | Some c -> Uchar.to_int c
+
+	(* Older sedlex versions generate calls to next instead. *)
+	let next buf =
+		let c = __private__next_int buf in
+		if c < 0 then None else Some (Uchar.of_int c)
+
+	let lexeme_start = function Source b -> b.start | Fallback b -> Sedlexing.lexeme_start b
+	let lexeme_end = function Source b -> b.pos | Fallback b -> Sedlexing.lexeme_end b
+
+	let first_char = function
+		| Source b -> UCharExt.int_of_uchar (UTF8.look b.text b.start_byte)
+		| Fallback b -> Uchar.to_int (Sedlexing.lexeme_char b 0)
+
+	let lexeme = function
+		| Source b -> String.sub b.text b.start_byte (b.byte - b.start_byte)
+		| Fallback b -> Sedlexing.Utf8.lexeme b
+end
+
+open Sedlexing
+
+let lexbuf_from_string = Sedlexing.from_string
 
 type xml_lexing_context = {
 	open_tag : string;
@@ -309,7 +366,9 @@ Globals.get_error_pos_ref := get_error_pos
 
 let reset() = Buffer.reset buf
 let contents() = Buffer.contents buf
-let store lexbuf = Buffer.add_string buf (lexeme lexbuf)
+let store = function
+	| Source b -> Buffer.add_substring buf b.text b.start_byte (b.byte - b.start_byte)
+	| Fallback _ as lexbuf -> Buffer.add_string buf (lexeme lexbuf)
 let add c = Buffer.add_string buf c
 
 let mk_tok t pmin pmax =
@@ -326,7 +385,7 @@ let mk_keyword lexbuf kwd =
 	mk lexbuf (Kwd kwd)
 
 let invalid_char lexbuf =
-	error (Invalid_character (Uchar.to_int (lexeme_char lexbuf 0))) (lexeme_start lexbuf)
+	error (Invalid_character (first_char lexbuf)) (lexeme_start lexbuf)
 
 let ident = [%sedlex.regexp?
 	(
@@ -638,7 +697,7 @@ and regexp lexbuf =
 	| '\\', ('\\' | '$' | '.' | '*' | '+' | '^' | '|' | '{' | '}' | '[' | ']' | '(' | ')' | '?' | '-' | '0'..'9') -> add (lexeme lexbuf); regexp lexbuf
 	| '\\', ('w' | 'W' | 'b' | 'B' | 's' | 'S' | 'd' | 'D' | 'x') -> add (lexeme lexbuf); regexp lexbuf
 	| '\\', ('u' | 'U'), ('0'..'9' | 'a'..'f' | 'A'..'F'), ('0'..'9' | 'a'..'f' | 'A'..'F'), ('0'..'9' | 'a'..'f' | 'A'..'F'), ('0'..'9' | 'a'..'f' | 'A'..'F') -> add (lexeme lexbuf); regexp lexbuf
-	| '\\', Compl '\\' -> error (Invalid_character (Uchar.to_int (lexeme_char lexbuf 0))) (lexeme_end lexbuf - 1)
+	| '\\', Compl '\\' -> error (Invalid_character (first_char lexbuf)) (lexeme_end lexbuf - 1)
 	| '/' -> regexp_options lexbuf, lexeme_end lexbuf
 	| Plus (Compl ('\\' | '/' | '\r' | '\n')) -> store lexbuf; regexp lexbuf
 	| _ -> die "" __LOC__

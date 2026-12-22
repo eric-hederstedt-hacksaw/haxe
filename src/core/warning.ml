@@ -48,7 +48,7 @@ let parse_options s ps =
 	Std.finally (fun () ->
 		restore()
 	) (fun () ->
-		let lexbuf = Sedlexing.Utf8.from_string s in
+		let lexbuf = Lexer.lexbuf_from_string s in
 		parse_options s ps lexbuf
 	) ()
 

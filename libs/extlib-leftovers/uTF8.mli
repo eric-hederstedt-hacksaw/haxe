@@ -36,6 +36,9 @@ exception Malformed_code
    to test their validity for strings from untrusted origins. *)
 val validate : t -> unit
 
+(** Like [validate], but only accepts UTF-8 encodings of Unicode scalar values. *)
+val is_valid_unicode : t -> bool
+
 (* All functions below assume string are valid UTF-8.  If not,
  * the result is unspecified. *)
 
