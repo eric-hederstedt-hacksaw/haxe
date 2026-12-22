@@ -36,13 +36,14 @@ type t = {
   mutable rope : rope;     (* the left part is a rope *)
   mutable buffer : bytes; (* the right part is a buffer... *)
   mutable position : int;  (* ...with [position] bytes used *)
+  capacity : int;          (* replacement buffers always have the same size *)
 }
 
 let create n =
   let n = if n < 1 then 1 else n in
   let n = if n > Sys.max_string_length then Sys.max_string_length else n in
   let s = Bytes.create n in
-  { rope = rope_empty; buffer = s; position = 0; }
+  { rope = rope_empty; buffer = s; position = 0; capacity = n; }
 
 let reset b =
   b.rope <- rope_empty;
@@ -116,7 +117,7 @@ let nth b i =
 let move_buffer_to_rope b =
   let pos = b.position in
   if pos > 0 then begin
-    let n = Bytes.length b.buffer in
+    let n = b.capacity in
     if pos = n then begin
       (* whole buffer goes to the rope; faster to allocate a new buffer *)
       b.rope <- App (b.rope, Str (Bytes.unsafe_to_string b.buffer), rope_length b.rope + pos);
@@ -129,16 +130,23 @@ let move_buffer_to_rope b =
     b.position <- 0
   end
 
-let add_char b c =
-  if b.position = Bytes.length b.buffer then move_buffer_to_rope b;
+let add_char_slow b c =
+  if b.position = b.capacity then move_buffer_to_rope b;
+  Bytes.set b.buffer b.position c;
+  b.position <- b.position + 1
+
+let[@inline] add_char b c =
   let pos = b.position in
-  Bytes.set b.buffer pos c;
-  b.position <- pos + 1
+  if pos >= 0 && pos < b.capacity then begin
+    Bytes.unsafe_set b.buffer pos c;
+    b.position <- pos + 1
+  end else
+    add_char_slow b c
 
 (* allocates space for [len] bytes and returns the corresponding place
    (as a string and an offset within that string) *)
 let alloc b len =
-  let n = Bytes.length b.buffer in
+  let n = b.capacity in
   let pos = b.position in
   let len' = pos + len in
   if len' <= n then begin
@@ -164,7 +172,7 @@ let alloc b len =
 
 let safe_add_substring b s offset len =
   let pos = b.position in
-  if len <= Bytes.length b.buffer - pos then begin
+  if len <= b.capacity - pos then begin
     String.blit s offset b.buffer pos len;
     b.position <- pos + len
   end else begin

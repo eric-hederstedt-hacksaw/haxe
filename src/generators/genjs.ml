@@ -179,13 +179,13 @@ let base64_digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 let rec write_vlq buf vlq =
 	let digit = vlq land 31 in
 	let next = vlq asr 5 in
-	Rbuffer.add_char buf base64_digits.[if next > 0 then digit lor 32 else digit];
+	Rbuffer.add_char buf (String.unsafe_get base64_digits (if next > 0 then digit lor 32 else digit));
 	if next > 0 then write_vlq buf next
 
 let base64_vlq buf number =
 	let vlq = if number < 0 then ((-number) lsl 1) + 1 else number lsl 1 in
 	if vlq land 31 = vlq then
-		Rbuffer.add_char buf base64_digits.[vlq]
+		Rbuffer.add_char buf (String.unsafe_get base64_digits vlq)
 	else
 		write_vlq buf vlq
 
