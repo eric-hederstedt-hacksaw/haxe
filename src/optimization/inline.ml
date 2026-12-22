@@ -205,7 +205,6 @@ let api_inline ctx c field params p =
 type in_local = {
 	i_var : tvar;
 	i_subst : tvar;
-	i_outside : bool;
 	i_abstract_this : bool;
 	mutable i_captured : bool;
 	mutable i_write : bool;
@@ -310,7 +309,6 @@ class inline_state ctx ethis params cf f p = object(self)
 			let i = {
 				i_var = v;
 				i_subst = v';
-				i_outside = false;
 				i_abstract_this = Meta.has Meta.This v.v_meta;
 				i_captured = false;
 				i_write = false;
@@ -331,7 +329,6 @@ class inline_state ctx ethis params cf f p = object(self)
 			{
 				i_var = v;
 				i_subst = v;
-				i_outside = true;
 				i_abstract_this = Meta.has Meta.This v.v_meta;
 				i_captured = false;
 				i_write = false;
@@ -532,7 +529,7 @@ class inline_state ctx ethis params cf f p = object(self)
 				{e with eexpr = TCall(e1,[e2'])}
 			| TCall(e1,el) ->
 				let e1 = inline_params true false e1 in
-				let el = List.map (inline_params false false) el in
+				let el = List.map inline_value el in
 				{e with eexpr = TCall(e1,el)}
 			| TBinop((OpAssign | OpAssignOp _ as op),e1,e2) ->
 				let e1 = inline_params false true e1 in
@@ -540,9 +537,11 @@ class inline_state ctx ethis params cf f p = object(self)
 				{e with eexpr = TBinop(op,e1,e2)}
 			| TUnop((Increment | Decrement) as op,flag,e1) ->
 				{e with eexpr = TUnop(op,flag,inline_params false true e1)}
-			| _ -> Type.map_expr (inline_params false false) e
+			| _ -> Type.map_expr inline_value e
+		and inline_value e =
+			inline_params false false e
 		in
-		let e = (if PMap.is_empty subst then e else inline_params false false e) in
+		let e = (if PMap.is_empty subst then e else inline_value e) in
 		let init = match vars with [] -> None | l -> Some l in
 		let md = ctx.curclass.cl_module.m_extra.m_display in
 		md.m_inline_calls <- (cf.cf_name_pos,{p with pmax = p.pmin + String.length cf.cf_name}) :: md.m_inline_calls;
@@ -604,32 +603,31 @@ class inline_state ctx ethis params cf f p = object(self)
 			| _ -> unify_func());
 		end;
 		let vars = Hashtbl.create 0 in
-		let rec map_var map_type v =
-			if not (Hashtbl.mem vars v.v_id) then begin
+		let map_var map_expr map_type v =
+			if not (Hashtbl.mem vars v.v_id) && Hashtbl.mem locals v.v_id then begin
 				Hashtbl.add vars v.v_id ();
-				if not (self#read v).i_outside then begin
-					v.v_type <- map_type v.v_type;
-					match v.v_extra with
-					| Some ({v_expr = Some e} as ve) ->
-						v.v_extra <- Some(var_extra ve.v_params (Some (map_expr_type map_type e)));
-					| _ ->
-						()
-				end
+				v.v_type <- map_type v.v_type;
+				match v.v_extra with
+				| Some ({v_expr = Some e} as ve) ->
+					v.v_extra <- Some(var_extra ve.v_params (Some (map_expr e)));
+				| _ ->
+					()
 			end;
 			v
-		and map_expr_type map_type e =
-			(*
-				No need to change typing of arguments of inlined call
-				because they were already properly typed prior to inlining.
-			*)
-			let map_type =
-				if List.memq e params then (fun t -> t)
-				else map_type
-			in
-			let e = Type.map_expr_type (map_expr_type map_type) map_type (map_var map_type) e in
-			CallUnification.maybe_reapply_overload_call ctx e
 		in
-		let e = map_expr_type map_type e in
+		(* Arguments are already typed. Use one visitor for their entire subtree
+		   and one for the body, sharing variable visits and overload resolution. *)
+		let rec map_arg e =
+			CallUnification.maybe_reapply_overload_call ctx (Type.map_expr_type map_arg Fun.id map_arg_var e)
+		and map_arg_var v =
+			map_var map_arg Fun.id v
+		and map_body e =
+			if List.memq e params then map_arg e else
+			CallUnification.maybe_reapply_overload_call ctx (Type.map_expr_type map_body map_type map_body_var e)
+		and map_body_var v =
+			map_var map_body map_type v
+		in
+		let e = map_body e in
 		let rec drop_unused_vars e =
 			match e.eexpr with
 			| TVar (v, Some { eexpr = TConst _ }) ->
@@ -701,7 +699,7 @@ let rec type_inline ctx cf f ethis params tret config p ?(self_calling_closure=f
 			)
 		| TVar (v,eo) ->
 			if has_var_flag v VStatic then typing_error "Inline functions cannot have static locals" v.v_pos;
-			{ e with eexpr = TVar ((state#declare v).i_subst,opt (map false false) eo)}
+			{ e with eexpr = TVar ((state#declare v).i_subst,opt map_value eo)}
 		| TReturn eo when not state#in_local_fun ->
 			if not term then begin
 				match cf.cf_kind with
@@ -733,7 +731,7 @@ let rec type_inline ctx cf f ethis params tret config p ?(self_calling_closure=f
 		| TSwitch (e1,cases,def) when term ->
 			let term = term && (is_exhaustive e1 def) in
 			let cases = List.map (fun (el,e) ->
-				let el = List.map (map false false) el in
+				let el = List.map map_value el in
 				el, map term false e
 			) cases in
 			let def = opt (map term false) def in
@@ -832,7 +830,7 @@ let rec type_inline ctx cf f ethis params tret config p ?(self_calling_closure=f
 		| TCall(e1,el) ->
 			state#set_side_effect;
 			let e1 = map false true e1 in
-			let el = List.map (map false false) el in
+			let el = List.map map_value el in
 			{e with eexpr = TCall(e1,el)}
 		| TConst TSuper ->
 			typing_error "Cannot inline function containing super" po
@@ -846,9 +844,11 @@ let rec type_inline ctx cf f ethis params tret config p ?(self_calling_closure=f
 			{e with eexpr = TMeta(m,e1)}
 		| TNew _ | TBinop ((OpAssignOp _ | OpAssign),_,_) | TUnop ((Increment|Decrement),_,_) ->
 			state#set_side_effect;
-			Type.map_expr (map false false) e
+			Type.map_expr map_value e
 		| _ ->
-			Type.map_expr (map false false) e
+			Type.map_expr map_value e
+	and map_value e =
+		map false false e
 	in
 	let e = map true false f.tf_expr in
 	let rec arg_types params tf_args =
