@@ -378,7 +378,8 @@ module ConstPropagation = DataFlow(struct
 	let flag = FlagExecutable
 
 	let get_cell cells v =
-		try cells.(Graph.var_index v) with Not_found -> Top
+		let i = v.v_analyzer_index in
+		if i < 0 then Top else cells.(i)
 
 	let top = Top
 	let bottom = Bottom
@@ -977,7 +978,7 @@ module Run = struct
 		let e = time_pass actx ["<-";"to-texpr"] AnalyzerTexprTransformer.to_texpr actx in
 		if actx.com.debug then add_debug_expr actx "after to-texpr" e;
 		Table.iter (fun vi ->
-			vi.vi_var.v_extra <- vi.vi_extra;
+			vi.vi_var.v_analyzer_index <- vi.vi_old_index;
 		) actx.graph.g_var_infos;
 		let e = if actx.config.fusion then time_pass actx ["<-";"fusion"] (Fusion.apply actx) e else e in
 		if actx.com.debug then add_debug_expr actx "after fusion" e;

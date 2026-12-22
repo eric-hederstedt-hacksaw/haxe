@@ -70,6 +70,7 @@ let alloc_var =
 			v_extra = None;
 			v_meta = [];
 			v_pos = p;
+			v_analyzer_index = -1;
 			v_flags = (match kind with VUser TVOLocalFunction -> int_of_var_flag VFinal | _ -> 0);
 		}
 	)

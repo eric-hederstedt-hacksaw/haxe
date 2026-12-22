@@ -306,7 +306,7 @@ module Graph = struct
 
 	type var_info = {
 		vi_var : tvar;                            (* The variable itself *)
-		vi_extra : tvar_extra option;             (* The original v_extra *)
+		vi_old_index : int;                       (* The previous analyzer index *)
 		vi_bb_declare : BasicBlock.t;             (* The block where this variable was declared *)
 		mutable vi_origin : tvar;                 (* The origin variable of this variable *)
 		mutable vi_writes : var_write;            (* A list of blocks that assign to this variable *)
@@ -327,17 +327,10 @@ module Graph = struct
 
 	(* variables *)
 
-	(* These temporary markers contain only the index, never graph or variable
-	   data. Most methods fit in the same small range of indices. *)
-	let index_marker i =
-		Some (var_extra [] (Some (mk (TConst (TInt (Int32.of_int i))) t_dynamic null_pos)))
-
-	let index_markers = Array.init 256 index_marker
-
 	let create_var_info g bb v =
 		let vi = {
 			vi_var = v;
-			vi_extra = v.v_extra;
+			vi_old_index = v.v_analyzer_index;
 			vi_bb_declare = bb;
 			vi_origin = v;
 			vi_writes = [];
@@ -346,20 +339,23 @@ module Graph = struct
 			vi_reaching_def = None;
 		} in
 		Table.add g.g_var_infos vi;
-		let i = Table.length g.g_var_infos - 1 in
-		v.v_extra <- if i < Array.length index_markers then index_markers.(i) else index_marker i;
+		v.v_analyzer_index <- Table.length g.g_var_infos - 1;
 		vi
 
-	let var_index v = match v.v_extra with
-		| Some {v_expr = Some {eexpr = TConst (TInt i32)}} -> Int32.to_int i32
-		| _ -> raise Not_found
+	let var_index v =
+		let i = v.v_analyzer_index in
+		if i < 0 then raise Not_found;
+		i
 
-	let get_var_info g v = match var_index v with
-		| i -> Table.get g.g_var_infos i
-		| exception Not_found ->
+	let get_var_info g v =
+		let i = v.v_analyzer_index in
+		if i >= 0 then
+			Table.get g.g_var_infos i
+		else begin
 			print_endline "Unbound variable, please report this";
 			print_endline (Printer.s_tvar v);
 			create_var_info g g.g_unreachable v
+		end
 
 	let add_var_def bb vi =
 		if bb.bb_id > 0 then begin

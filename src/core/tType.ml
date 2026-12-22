@@ -137,6 +137,7 @@ and tvar = {
 	mutable v_meta : metadata;
 	mutable v_flags : int;
 	v_pos : pos;
+	mutable v_analyzer_index : int; (* Index in the active graph, or -1 outside analysis *)
 }
 
 and tfunc = {
