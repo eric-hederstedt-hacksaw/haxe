@@ -218,9 +218,15 @@ and mark_abstract dce a = if not (Meta.has Meta.Used a.a_meta) then begin
 	a.a_meta <- (mk_used_meta a.a_pos) :: a.a_meta
 end
 
-(* mark a type as kept *)
-and mark_t dce p t =
-	if not (List.exists (fun t2 -> Type.fast_eq t t2) dce.t_stack) then begin
+(* No stack search or push for types with nothing left to mark. *)
+and mark_t dce p t = match t with
+	| TDynamic _ | TAnon _ -> ()
+	| TInst(c,[]) when Meta.has Meta.Used c.cl_meta -> ()
+	| TEnum(e,[]) when Meta.has Meta.Used e.e_meta -> ()
+	| TAbstract(a,[]) when Meta.has Meta.CoreType a.a_meta && not (Meta.has Meta.MultiType a.a_meta) ->
+		mark_abstract dce a
+	| _ when List.exists (fun t2 -> Type.fast_eq t t2) dce.t_stack -> ()
+	| _ ->
 		dce.t_stack <- t :: dce.t_stack;
 		begin match follow t with
 		| TInst({cl_kind = KTypeParameter tl} as c,pl) ->
@@ -252,7 +258,6 @@ and mark_t dce p t =
 		| TLazy _ | TDynamic _ | TType _ | TAnon _ | TMono _ -> ()
 		end;
 		dce.t_stack <- List.tl dce.t_stack
-	end
 
 let mark_mt dce mt = match mt with
 	| TClassDecl c ->
