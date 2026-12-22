@@ -167,7 +167,18 @@ let rec length_aux s c i =
     invalid_arg "UTF8.length" in
   length_aux s (c + 1) (i + k)
 
-let length s = length_aux s 0 0
+(* Check the high bits of eight bytes at once. Leave the first non-ASCII
+   block and any trailing bytes to the caller's usual decoding loop. *)
+let rec skip_ascii_blocks s i =
+  if i + 8 <= String.length s &&
+     Int64.logand (Bytes.get_int64_ne (Bytes.unsafe_of_string s) i) 0x8080808080808080L = 0L
+  then skip_ascii_blocks s (i + 8)
+  else i
+
+let length s =
+  if String.length s < 8 then length_aux s 0 0 else
+  let i = skip_ascii_blocks s 0 in
+  length_aux s i i
 
 let rec iter_aux proc s i =
   if i >= String.length s then () else
@@ -210,7 +221,7 @@ let validate s =
       if n lsr 16 < 0x400 then raise Malformed_code else
       main (i + 6)
     else raise Malformed_code in
-  main 0
+  main (skip_ascii_blocks s 0)
 
 module Buf =
   struct
