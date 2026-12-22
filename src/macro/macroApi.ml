@@ -1975,8 +1975,7 @@ let macro_api ccom get_api =
 		);
 		"flush_disk_cache", vfun0 (fun () ->
 			let com = (get_api()).get_com() in
-			com.file_lookup_cache#clear;
-			com.readdir_cache#clear;
+			Common.clear_file_cache com;
 			vnull
 		);
 		"get_pos_infos", vfun1 (fun p ->
@@ -2082,8 +2081,7 @@ let macro_api ccom get_api =
 				mcom.class_path <- cp :: mcom.class_path;
 			| None ->
 				());
-			com.file_lookup_cache#clear;
-			com.readdir_cache#clear;
+			Common.clear_file_cache com;
 			vnull
 		);
 		"add_native_lib", vfun1 (fun file ->
