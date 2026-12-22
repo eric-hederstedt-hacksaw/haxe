@@ -32,15 +32,18 @@ type sourcemap = {
 	mutable print_comma : bool;
 	mutable output_last_col : int;
 	mutable output_current_col : int;
-	mutable current_expr : sourcemap_pos option;
+	mutable current_expr : sourcemap_pos;
 }
 
 and sourcemap_pos = {
 	file : int;
-	offset : int;
+	source : pos;
 	line : int;
 	col : int;
 }
+
+(* Only expressions with non-negative source offsets can establish a mapping. *)
+let unmapped = { file = 0; source = null_pos; line = 0; col = 0 }
 
 type ctx = {
 	com : Common.context;
@@ -182,7 +185,7 @@ let rec write_vlq buf vlq =
 	Rbuffer.add_char buf (String.unsafe_get base64_digits (if next > 0 then digit lor 32 else digit));
 	if next > 0 then write_vlq buf next
 
-let base64_vlq buf number =
+let[@inline] base64_vlq buf number =
 	let vlq = if number < 0 then ((-number) lsl 1) + 1 else number lsl 1 in
 	if vlq land 31 = vlq then
 		Rbuffer.add_char buf (String.unsafe_get base64_digits vlq)
@@ -220,12 +223,12 @@ let add_source_mapping smap pos =
 	let last = smap.source_last_pos in
 	(* Generated subexpressions often have exactly the enclosing position.
 	   Distinct offsets can still share coordinates after a #line directive. *)
-	if last.file <> file || last.offset <> pos.pmin then begin
+	if last.file <> file || last.source.pmin <> pos.pmin then begin
 		let line,col = Lexer.find_line pos.pmin lines in
 		let line = line - 1 in
 		if last.file <> file || last.line <> line || last.col <> col then begin
-			let pos = {file;offset = pos.pmin;line;col} in
-			smap.current_expr <- Some pos;
+			let pos = {file;source = pos;line;col} in
+			smap.current_expr <- pos;
 			encode_mapping smap pos
 		end
 	end
@@ -233,23 +236,23 @@ let add_source_mapping smap pos =
 (* Return the enclosing mapping directly instead of allocating a closure to restore it. *)
 let add_mapping ctx e =
 	match ctx.smap with
-	| None -> None
+	| None -> unmapped
 	| Some smap ->
 		let old = smap.current_expr in
-		if e.epos.pmin >= 0 then add_source_mapping smap e.epos;
+		if e.epos != smap.source_last_pos.source && e.epos.pmin >= 0 then add_source_mapping smap e.epos;
 		old
 
 let restore_mapping ctx old =
 	match ctx.smap with
-	| None -> ()
-	| Some smap -> smap.current_expr <- old
+	| Some smap when smap.current_expr != old -> smap.current_expr <- old
+	| _ -> ()
 
 let start_mapped_line smap =
 	Rbuffer.add_char smap.mappings ';';
 	smap.output_last_col <- 0;
 	smap.output_current_col <- 0;
 	smap.print_comma <- false;
-	match smap.current_expr with None -> () | Some pos -> encode_mapping smap pos
+	if smap.current_expr != unmapped then encode_mapping smap smap.current_expr
 
 let rec scan_newlines smap str from =
 	match String.index_from_opt str from '\n' with
@@ -1905,7 +1908,7 @@ let alloc_ctx com es_version =
 	let smap =
 		if com.debug || Common.defined com Define.JsSourceMap || Common.defined com Define.SourceMap then
 			Some {
-				source_last_pos = { file = 0; offset = -1; line = 0; col = 0};
+				source_last_pos = unmapped;
 				print_comma = false;
 				output_last_col = 0;
 				output_current_col = 0;
@@ -1913,7 +1916,7 @@ let alloc_ctx com es_version =
 				sources_hash = Hashtbl.create 0;
 				last_source = None;
 				mappings = Rbuffer.create 16000;
-				current_expr = None;
+				current_expr = unmapped;
 			}
 		else
 			None
