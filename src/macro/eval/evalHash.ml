@@ -17,13 +17,22 @@
 	Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  *)
 
-let reverse_map = Hashtbl.create 0
+(* The keys are already hashes. *)
+module ReverseMap = Hashtbl.Make(struct
+	type t = int
+	let equal (a : int) b = a = b
+	let hash i = i
+end)
 
-let rev_hash i = Hashtbl.find reverse_map i
+let reverse_map = ReverseMap.create 0
+
+let rev_hash i = ReverseMap.find reverse_map i
 
 let hash f =
 	let i = Hashtbl.hash f in
-	Hashtbl.replace reverse_map i f;
+	(* The macro API repeatedly registers the same field name literals. *)
+	if not (try rev_hash i == f with Not_found -> false) then
+		ReverseMap.replace reverse_map i f;
 	i
 
 let path_hash path = hash (Globals.s_type_path path)
