@@ -291,7 +291,9 @@ module DataFlow (M : DataFlowApi) = struct
 				false
 		in
 		let visit_expressions bb =
-			DynArray.iter (fun e -> ignore (visit_expression bb false e)) bb.bb_el;
+			for i = 0 to DynArray.length bb.bb_el - 1 do
+				ignore (visit_expression bb false (DynArray.get bb.bb_el i))
+			done;
 			match bb.bb_terminator with
 			| TermCondBranch e1 ->
 				visit_expression bb true e1
@@ -302,12 +304,13 @@ module DataFlow (M : DataFlowApi) = struct
 				false
 		in
 		let visit_phis bb =
-			DynArray.iter (fun e ->
+			for i = 0 to DynArray.length bb.bb_phi - 1 do
+				let e = DynArray.get bb.bb_phi i in
 				match e.eexpr with
 					| TBinop(OpAssign,{eexpr = TLocal v},{eexpr = TCall({eexpr = TConst (TString "phi")},el)}) ->
 						set_lattice_cell v (visit_phi bb el)
 					| _ -> die "" __LOC__
-			) bb.bb_phi
+			done
 		in
 		let rec loop () = match !cfg_work_list,!ssa_work_list with
 			| edge :: edges,_ ->
@@ -382,17 +385,17 @@ module ConstPropagation = DataFlow(struct
 		| ModuleType(mt1,_),ModuleType (mt2,_) -> mt1 == mt2
 		| _ -> false
 
+	let wrap p = function
+		| Const ct -> mk (TConst ct) t_dynamic null_pos
+		| Null t -> mk (TConst TNull) t p
+		| _ -> raise Exit
+
+	let unwrap e = match e.eexpr with
+		| TConst ct -> Const ct
+		| _ -> raise Exit
+
 	let transfer ctx cells =
 		let rec eval e =
-			let wrap = function
-				| Const ct -> mk (TConst ct) t_dynamic null_pos
-				| Null t -> mk (TConst TNull) t e.epos
-				| _ -> raise Exit
-			in
-			let unwrap e = match e.eexpr with
-				| TConst ct -> Const ct
-				| _ -> raise Exit
-			in
 			match e.eexpr with
 			| TConst (TSuper | TThis) ->
 				Bottom
@@ -412,8 +415,8 @@ module ConstPropagation = DataFlow(struct
 			| TBinop(op,e1,e2) ->
 				let cl1 = eval e1 in
 				let cl2 = eval e2 in
-				let e1 = wrap cl1 in
-				let e2 = wrap cl2 in
+				let e1 = wrap e.epos cl1 in
+				let e2 = wrap e.epos cl2 in
 				let e = {e with eexpr = TBinop(op,e1,e2)} in
 				let e' = optimize_binop e op e1 e2 in
 				if e != e' then
@@ -422,7 +425,7 @@ module ConstPropagation = DataFlow(struct
 					unwrap e'
 			| TUnop(op,flag,e1) ->
 				let cl1 = eval e1 in
-				let e1 = wrap cl1 in
+				let e1 = wrap e.epos cl1 in
 				let e = {e with eexpr = TUnop(op,flag,e1)} in
 				let e' = optimize_unop e op flag e1 in
 				if e != e' then
@@ -448,14 +451,14 @@ module ConstPropagation = DataFlow(struct
 				begin match follow e1.etype,eval e1 with
 					| TEnum _,EnumValue(i,_) -> Const (TInt (Int32.of_int i))
 					| _,e1 ->
-						begin match Inline.api_inline2 ctx.com c cf.cf_name [wrap e1] e.epos with
+						begin match Inline.api_inline2 ctx.com c cf.cf_name [wrap e.epos e1] e.epos with
 							| None -> raise Exit
 							| Some e -> eval e
 						end
 				end
 			| TCall ({ eexpr = TField (_,FStatic(c,cf))},el) ->
 				let el = List.map eval el in
-				let el = List.map wrap el in
+				let el = List.map (wrap e.epos) el in
 				begin match Inline.api_inline2 ctx.com c cf.cf_name el e.epos with
 					| None -> raise Exit
 					| Some e -> eval e
@@ -557,47 +560,43 @@ module CopyPropagation = DataFlow(struct
 		loop e
 
 	let commit ctx cells =
-		let rec commit bb e = match e.eexpr with
-			| TLocal v when not (has_var_flag v VCaptured) ->
-				begin try
-					let i = var_index v in
-					let leave () =
-						cells.(i) <- Top;
-						raise Not_found
-					in
-					begin match cells.(i) with
-					| Local v' ->
-						if not (type_change_ok ctx.com v'.v_type v.v_type) then leave();
-						let v'' = get_var_origin ctx.graph v' in
-						(* This restriction is in place due to how we currently reconstruct the AST. Multiple SSA-vars may be turned back to
-						the same origin var, which creates interference that is not tracked in the analysis. We address this by only
-						considering variables whose origin-variables are assigned to at most once. *)
-						let writes = (get_var_info ctx.graph v'').vi_writes in
-						begin match writes with
-							| [bb'] when in_scope bb bb' -> ()
-							| _ -> leave()
-						end;
-						commit bb {e with eexpr = TLocal v'}
-					| This t ->
-						if not (type_change_ok ctx.com t v.v_type) then leave();
-						mk (TConst TThis) t e.epos
-					| Top | Bottom ->
+		let leave i e =
+			cells.(i) <- Top;
+			e
+		in
+		let commit_block bb =
+			let rec commit e = match e.eexpr with
+				| TLocal v when not (has_var_flag v VCaptured) ->
+					begin try
+						let i = var_index v in
+						match cells.(i) with
+						| Local v' ->
+							if not (type_change_ok ctx.com v'.v_type v.v_type) then leave i e else
+							let v'' = get_var_origin ctx.graph v' in
+							(* Reconstructing the AST can merge multiple SSA variables back
+							   into one. Only propagate a local with a single write in scope. *)
+							begin match (get_var_info ctx.graph v'').vi_writes with
+								| [bb'] when in_scope bb bb' -> commit {e with eexpr = TLocal v'}
+								| _ -> leave i e
+							end
+						| This t ->
+							if type_change_ok ctx.com t v.v_type then mk (TConst TThis) t e.epos else leave i e
+						| Top | Bottom ->
+							e
+					with Not_found ->
 						e
-					end;
-				with Not_found ->
-					e
-				end
-			| TBinop((OpAssign | OpAssignOp _ as op),({eexpr = TLocal _} as e1),e2) ->
-				let e2 = commit bb e2 in
-				{e with eexpr = TBinop(op,e1,e2)}
-			| _ ->
-				Type.map_expr (commit bb) e
+					end
+				| TBinop((OpAssign | OpAssignOp _ as op),({eexpr = TLocal _} as e1),e2) ->
+					let e2' = commit e2 in
+					if e2' == e2 then e else {e with eexpr = TBinop(op,e1,e2')}
+				| _ ->
+					Type.map_expr commit e
+			in
+			dynarray_map commit bb.bb_el;
+			bb.bb_terminator <- terminator_map commit bb.bb_terminator
 		in
 		if Array.exists (function Local _ | This _ -> true | _ -> false) cells then
-			Graph.iter_dom_tree ctx.graph (fun bb ->
-				dynarray_map (commit bb) bb.bb_el;
-				bb.bb_terminator <- terminator_map (commit bb) bb.bb_terminator;
-			)
+			Graph.iter_dom_tree ctx.graph commit_block
 end)
 
 (*
@@ -647,12 +646,16 @@ module LocalDce = struct
 		let rec use v =
 			if not (is_used v) then begin
 				add_var_flag v VAnalyzed;
-				(try expr (get_var_value ctx.graph v) with Not_found -> ());
-				begin match (get_var_info ctx.graph v).vi_reaching_def with
+				let vi = get_var_info ctx.graph v in
+				begin match vi.vi_value with
+					| None -> ()
+					| Some loc -> (try expr (get_var_value loc) with Not_found -> ())
+				end;
+				begin match vi.vi_reaching_def with
 					| None ->
 						(* We don't want to fully recurse for the origin variable because we don't care about its
 						   reaching definition (issue #10972). Simply marking it as being used should be sufficient. *)
-						let v' = get_var_origin ctx.graph v in
+						let v' = vi.vi_origin in
 						if not (is_used v') then
 							add_var_flag v' VAnalyzed
 					| Some vi ->

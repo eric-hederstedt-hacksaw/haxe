@@ -315,12 +315,7 @@ module Graph = struct
 			vi.vi_writes <- bb :: vi.vi_writes;
 		end
 
-	let get_var_value g v =
-		let value = (get_var_info g v).vi_value in
-		let bb,luk = match value with
-			| None -> raise Not_found
-			| Some l -> l
-		in
+	let get_var_value (bb,luk) =
 		match (get_texpr bb luk).eexpr with
 		| TVar(_,Some e) | TBinop(OpAssign,_,e) -> e
 		| _ -> die "" __LOC__
