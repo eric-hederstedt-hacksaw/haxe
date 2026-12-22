@@ -107,6 +107,8 @@ let tfun pl r = TFun (List.map (fun t -> "",false,t) pl,r)
 
 let fun_args l = List.map (fun (a,c,t) -> a, c <> None, t) l
 
+let empty_class_fields = PMap.create String.compare
+
 let mk_class m path pos name_pos =
 	{
 		cl_path = path;
@@ -122,10 +124,10 @@ let mk_class m path pos name_pos =
 		cl_using = [];
 		cl_super = None;
 		cl_implements = [];
-		cl_fields = PMap.empty;
+		cl_fields = empty_class_fields;
 		cl_ordered_statics = [];
 		cl_ordered_fields = [];
-		cl_statics = PMap.empty;
+		cl_statics = empty_class_fields;
 		cl_dynamic = None;
 		cl_array_access = None;
 		cl_constructor = None;
@@ -729,20 +731,35 @@ let field_type f =
 	| l -> monomorphs l f.cf_type
 
 let rec raw_class_field build_type c tl i =
-	let apply = apply_params c.cl_params tl in
+	let params = c.cl_params in
 	try
 		let f = PMap.find i c.cl_fields in
 		Some (c,tl), build_type f , f
-	with Not_found -> try (match c.cl_constructor with
-		| Some ctor when i = "new" -> Some (c,tl), build_type ctor,ctor
-		| _ -> raise Not_found)
-	with Not_found -> try
+	with Not_found ->
+		match c.cl_constructor with
+		| Some ctor when i = "new" ->
+			(try Some (c,tl), build_type ctor,ctor
+			with Not_found -> inherited_field build_type c params tl i)
+		| _ ->
+			inherited_field build_type c params tl i
+
+and parent_field build_type params args i c tl =
+	(* Apply the current bindings on the way up, then the parent's own
+	   parameters on the way back. Non-generic parents need neither map. *)
+	let tl' = match tl with
+		| [] -> []
+		| _ -> List.map (apply_params params args) tl
+	in
+	let (c2,t,f) as result = raw_class_field build_type c tl' i in
+	match c.cl_params with
+	| [] -> result
+	| pl -> c2,apply_params pl tl t,f
+
+and inherited_field build_type c params args i =
+	try
 		match c.cl_super with
-		| None ->
-			raise Not_found
-		| Some (c,tl) ->
-			let c2 , t , f = raw_class_field build_type c (List.map apply tl) i in
-			c2, apply_params c.cl_params tl t , f
+		| None -> raise Not_found
+		| Some (c,tl) -> parent_field build_type params args i c tl
 	with Not_found ->
 		match c.cl_kind with
 		| KTypeParameter tl ->
@@ -758,11 +775,8 @@ let rec raw_class_field build_type c tl i =
 						with
 							Not_found -> loop ctl)
 					| TInst (c,tl) ->
-						(try
-							let c2, t , f = raw_class_field build_type c (List.map apply tl) i in
-							c2, apply_params c.cl_params tl t, f
-						with
-							Not_found -> loop ctl)
+						(try parent_field build_type params args i c tl
+						with Not_found -> loop ctl)
 					| _ ->
 						loop ctl
 			in
@@ -777,11 +791,8 @@ let rec raw_class_field build_type c tl i =
 				| [] ->
 					raise Not_found
 				| (c,tl) :: l ->
-					try
-						let c2, t , f = raw_class_field build_type c (List.map apply tl) i in
-						c2, apply_params c.cl_params tl t, f
-					with
-						Not_found -> loop l
+					try parent_field build_type params args i c tl
+					with Not_found -> loop l
 			in
 			loop c.cl_implements
 
