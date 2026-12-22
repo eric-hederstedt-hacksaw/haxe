@@ -222,7 +222,7 @@ module BasicBlock = struct
 
 	let in_scope bb bb' = match bb'.bb_scopes with
 		| [] -> abort (Printf.sprintf "Scope-less block (kind: %s)" (s_block_kind bb'.bb_kind)) bb'.bb_pos
-		| scope :: _ -> List.mem scope bb.bb_scopes
+		| scope :: _ -> List.memq scope bb.bb_scopes
 
 	let terminator_map f term = match term with
 		| TermCondBranch e1 ->

@@ -47,7 +47,7 @@ module Ssa = struct
 	open BasicBlock
 	open Graph
 
-	let add_phi g bb v =
+	let add_phi bb v =
 		let p = bb.bb_pos in
 		let ev = mk (TLocal v) v.v_type p in
 		let el = List.map (fun _ -> ev) bb.bb_incoming in
@@ -56,28 +56,28 @@ module Ssa = struct
 		let e = mk (TBinop(OpAssign,ev,ec)) t_dynamic p in
 		add_phi_expr bb e
 
+	(* Finish each frontier before processing the definitions it enqueues. *)
+	let rec visit_frontier i vi work = function
+		| [] -> work
+		| y :: rest ->
+			let work = if y.bb_phi_visit = i then work else begin
+				y.bb_phi_visit <- i;
+				if not (in_scope y vi.vi_bb_declare) then work else begin
+					add_phi y vi.vi_var;
+					if List.memq y vi.vi_writes then work else y :: work
+				end
+			end in
+			visit_frontier i vi work rest
+
+	let rec insert_phis i vi = function
+		| [] -> ()
+		| x :: work ->
+			insert_phis i vi (visit_frontier i vi work x.bb_df)
+
 	let insert_phi ctx =
 		Table.iteri (fun i vi ->
-			let v = vi.vi_var in
-			if vi.vi_bb_declare == ctx.graph.g_unreachable then
-				()
-			else begin
-				let w = ref vi.vi_writes in
-				while !w <> [] do
-					let x = List.hd !w in
-					w := List.tl !w;
-					List.iter (fun y ->
-						if y.bb_phi_visit <> i then begin
-							y.bb_phi_visit <- i;
-							if in_scope y vi.vi_bb_declare then begin
-								add_phi ctx.graph y v;
-								if not (List.memq y vi.vi_writes) then
-									w := y :: !w
-							end
-						end
-					) x.bb_df;
-				done
-			end
+			if vi.vi_bb_declare != ctx.graph.g_unreachable then
+				insert_phis i vi vi.vi_writes
 		) ctx.graph.g_var_infos
 
 	let rec dominates bb_dom bb =
@@ -514,20 +514,34 @@ module CopyPropagation = struct
 	(* Copy sources don't depend on other cells. Collect them directly from
 	   SSA definitions, without scheduling or revisiting uses. *)
 	let collect g cells =
+		(* Only blocks reading a copy can change at commit. Constant propagation
+		   may remove reads but never introduces new ones. Phis aren't rewritten. *)
+		let has_uses = ref false in
+		let mark_use (bb,luk) = match luk with
+			| LUPhi _ -> ()
+			| LUEl _ | LUTerm ->
+				has_uses := true;
+				add_block_flag bb FlagCopyPropagation
+		in
 		iter_dom_tree g (fun bb ->
-			add_block_flag bb FlagCopyPropagation;
 			List.iter (fun edge -> add_edge_flag edge FlagCopyPropagation) bb.bb_incoming;
 			let visit e = match e.eexpr with
 				| TBinop(OpAssign,{eexpr = TLocal v},e2) | TVar(v,Some e2) ->
-					cells.(var_index v) <- (match e2.eexpr with
+					let copy = match e2.eexpr with
 						| TCall({eexpr = TConst (TString "phi")},el) -> phi_source bb el
-						| _ -> source e2)
+						| _ -> source e2
+					in
+					let i = var_index v in
+					cells.(i) <- copy;
+					if copy != NoCopy then
+						List.iter mark_use (Table.get g.g_var_infos i).vi_ssa_edges
 				| _ -> ()
 			in
 			DynArray.iter visit bb.bb_phi;
 			DynArray.iter visit bb.bb_el;
 			terminator_iter visit bb.bb_terminator
-		)
+		);
+		!has_uses
 
 	let commit ctx cells =
 		let leave i e =
@@ -565,13 +579,13 @@ module CopyPropagation = struct
 			dynarray_map commit bb.bb_el;
 			bb.bb_terminator <- terminator_map commit bb.bb_terminator
 		in
-		if Array.exists (fun c -> c != NoCopy) cells then
-			Graph.iter_dom_tree ctx.graph commit_block
+		Graph.iter_dom_tree ctx.graph (fun bb ->
+			if has_block_flag bb FlagCopyPropagation then commit_block bb
+		)
 
 	let apply ctx =
 		let cells = Array.make (Table.length ctx.graph.g_var_infos) NoCopy in
-		collect ctx.graph cells;
-		commit ctx cells
+		if collect ctx.graph cells then commit ctx cells
 end
 
 (*
