@@ -2008,7 +2008,12 @@ module StdNativeJson = struct
 		| JInt i -> if Int32.to_int (Int32.of_int i) = i then vint i else vfloat (float_of_int i)
 		| JFloat f -> vfloat f
 		| JString s -> encode_string s
-		| JArray l -> encode_array (List.map convert l)
+		| JArray l ->
+			(* Avoid an intermediate list and a forced minor GC when the
+			   first element of a large array is a newly allocated value. *)
+			let a = Array.make (List.length l) vnull in
+			List.iteri (fun i v -> a.(i) <- convert v) l;
+			encode_array_a a
 		| JObject fields ->
 			let obj = encode_obj [] in
 			List.iter (fun (name,v) ->
