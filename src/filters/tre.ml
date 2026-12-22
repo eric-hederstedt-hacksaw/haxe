@@ -164,39 +164,37 @@ let rec transform_function ctx is_recursive_call fn =
 	in
 	{ fn with tf_expr = body }
 
-let rec has_tail_recursion is_recursive_call cancel_tre function_end e =
-	match e.eexpr with
-	(* cancel tre inside of loops bodies *)
-	| TFor _ | TWhile _ ->
-		check_expr (has_tail_recursion is_recursive_call true false) e
-	(* cancel tre inside of try blocks *)
-	| TTry (e, catches) ->
-		has_tail_recursion is_recursive_call true function_end e
-		|| List.exists (fun (_, e) -> has_tail_recursion is_recursive_call cancel_tre function_end e) catches
-	(* named local function *)
-	| TBinop (OpAssign, { eexpr = TLocal ({ v_kind = VUser TVOLocalFunction } as v) }, { eexpr = TFunction fn }) ->
-		has_tail_recursion (is_recursive_named_local_call v) false true fn.tf_expr
-	(* anonymous function *)
-	| TFunction _ ->
-		false
-	| TReturn (Some { eexpr = TCall (callee, args)}) ->
-		not cancel_tre && is_recursive_call callee args
-	| TBlock exprs ->
-		let rec loop exprs =
-			match exprs with
-			| [] -> false
-			| [{ eexpr = TCall (callee, args) }] when not cancel_tre && function_end ->
-				is_recursive_call callee args
-			| { eexpr = TCall (callee, args) } :: [{ eexpr = TReturn None }] when not cancel_tre ->
-				is_recursive_call callee args
-			| e :: rest ->
-				let function_end = function_end && rest = [] in
-				has_tail_recursion is_recursive_call cancel_tre function_end e
-				|| loop rest
-		in
-		loop exprs
-	| _ ->
-		check_expr (has_tail_recursion is_recursive_call cancel_tre function_end) e
+let rec has_tail_recursion is_recursive_call e =
+	(* Share the visitors for each position within this function. Loops and
+	   try bodies disable both explicit and implicit tail calls. *)
+	let rec disabled e = visit true false e
+	and normal e = visit false false e
+	and last e = visit false true e
+	and visit cancel_tre function_end e = match e.eexpr with
+		| TFor _ | TWhile _ ->
+			check_expr disabled e
+		| TTry (e, catches) ->
+			disabled e || List.exists (fun (_, e) -> visit cancel_tre function_end e) catches
+		| TBinop (OpAssign, { eexpr = TLocal ({ v_kind = VUser TVOLocalFunction } as v) }, { eexpr = TFunction fn }) ->
+			has_tail_recursion (is_recursive_named_local_call v) fn.tf_expr
+		| TFunction _ ->
+			false
+		| TReturn (Some { eexpr = TCall (callee, args)}) ->
+			not cancel_tre && is_recursive_call callee args
+		| TBlock exprs ->
+			block cancel_tre function_end exprs
+		| _ ->
+			check_expr (if cancel_tre then disabled else if function_end then last else normal) e
+	and block cancel_tre function_end = function
+		| [] -> false
+		| [{ eexpr = TCall (callee, args) }] when not cancel_tre && function_end ->
+			is_recursive_call callee args
+		| { eexpr = TCall (callee, args) } :: [{ eexpr = TReturn None }] when not cancel_tre ->
+			is_recursive_call callee args
+		| e :: rest ->
+			visit cancel_tre (function_end && rest = []) e || block cancel_tre function_end rest
+	in
+	last e
 
 let run ctx =
 	if Common.defined ctx.com Define.NoTre then
@@ -217,7 +215,7 @@ let run ctx =
 				let is_recursive_call callee args =
 					is_tre_eligible && is_recursive_method_call ctx.curclass ctx.curfield callee args
 				in
-				if has_tail_recursion is_recursive_call false true fn.tf_expr then
+				if has_tail_recursion is_recursive_call fn.tf_expr then
 					(* print_endline ("TRE: " ^ ctx.curfield.cf_pos.pfile ^ ": " ^ ctx.curfield.cf_name); *)
 					let fn = transform_function ctx is_recursive_call fn in
 					{ e with eexpr = TFunction fn }

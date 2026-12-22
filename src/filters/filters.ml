@@ -136,13 +136,14 @@ end
 (* CHECK LOCAL VARS INIT *)
 
 let check_local_vars_init ctx e =
+	let vars = ref PMap.empty in
 	let intersect vl1 vl2 =
 		PMap.mapi (fun v t -> t && PMap.find v vl2) vl1
 	in
-	let join vars cvars =
+	let join cvars =
 		List.iter (fun v -> vars := intersect !vars v) cvars
 	in
-	let restore vars old_vars declared =
+	let restore old_vars declared =
 		(* restore variables declared in this block to their previous state *)
 		vars := List.fold_left (fun acc v ->
 			try	PMap.add v (PMap.find v old_vars) acc with Not_found -> PMap.remove v acc
@@ -151,13 +152,13 @@ let check_local_vars_init ctx e =
 	let declared = ref [] in
 	let outside_vars = ref IntMap.empty in
 	(* Set variables which belong to current function *)
-	let set_all_vars vars =
+	let set_all_vars () =
 		vars := PMap.mapi (fun id is_set -> if IntMap.mem id !outside_vars then is_set else true) !vars
 	in
-	let rec loop vars e =
+	let rec loop e =
 		match e.eexpr with
 		| TLocal v ->
-			let init = (try PMap.find v.v_id !vars with Not_found -> true) in
+			let init = PMap.is_empty !vars || (try PMap.find v.v_id !vars with Not_found -> true) in
 			if not init then begin
 				if IntMap.mem v.v_id !outside_vars then
 					if v.v_name = "this" then warning ctx WVarInit "this might be used before assigning a value to it" e.epos
@@ -175,14 +176,14 @@ let check_local_vars_init ctx e =
 					declared := v.v_id :: !declared;
 					vars := PMap.add v.v_id false !vars
 				| Some e ->
-					loop vars e
+					loop e
 			end
 		| TBlock el ->
 			let old = !declared in
 			let old_vars = !vars in
 			declared := [];
-			List.iter (loop vars) el;
-			restore vars old_vars (List.rev !declared);
+			List.iter loop el;
+			restore old_vars (List.rev !declared);
 			declared := old;
 		| TBinop (OpAssign,{ eexpr = TLocal v },e) when PMap.mem v.v_id !vars ->
 			begin match (Texpr.skip e).eexpr with
@@ -190,15 +191,15 @@ let check_local_vars_init ctx e =
 					(* We can be sure that the function doesn't execute immediately, so it's fine to
 					   consider the local initialized (issue #9919). *)
 					vars := PMap.add v.v_id true !vars;
-					loop vars e;
+					loop e;
 				| _ ->
-					loop vars e;
+					loop e;
 					vars := PMap.add v.v_id true !vars
 			end
 		| TIf (e1,e2,eo) ->
-			loop vars e1;
+			loop e1;
 			let vbase = !vars in
-			loop vars e2;
+			loop e2;
 			(match eo with
 			| None -> vars := vbase
 			(* ignore else false cases (they are added by the side-effect handler) *)
@@ -206,35 +207,35 @@ let check_local_vars_init ctx e =
 			| Some e ->
 				let v1 = !vars in
 				vars := vbase;
-				loop vars e;
+				loop e;
 				vars := intersect !vars v1)
 		| TWhile (cond,e,flag) ->
 			(match flag with
 			| NormalWhile when (match cond.eexpr with TParenthesis {eexpr = TConst (TBool true)} -> false | _ -> true) ->
-				loop vars cond;
+				loop cond;
 				let old = !vars in
-				loop vars e;
+				loop e;
 				vars := old;
 			| _ ->
-				loop vars e;
-				loop vars cond)
+				loop e;
+				loop cond)
 		| TTry (e,catches) ->
 			let cvars = List.map (fun (v,e) ->
 				let old = !vars in
-				loop vars e;
+				loop e;
 				let v = !vars in
 				vars := old;
 				v
 			) catches in
-			loop vars e;
-			join vars cvars;
+			loop e;
+			join cvars;
 		| TSwitch (e,cases,def) ->
-			loop vars e;
+			loop e;
 			let cvars = List.map (fun (ec,e) ->
 				let old = !vars in
-				List.iter (loop vars) ec;
+				List.iter loop ec;
 				vars := old;
-				loop vars e;
+				loop e;
 				let v = !vars in
 				vars := old;
 				v
@@ -244,30 +245,30 @@ let check_local_vars_init ctx e =
 				(match cvars with
 				| cv :: cvars ->
 					PMap.iter (fun i b -> if b then vars := PMap.add i b !vars) cv;
-					join vars cvars
+					join cvars
 				| [] -> ())
 			| None -> ()
 			| Some e ->
-				loop vars e;
-				join vars cvars)
+				loop e;
+				join cvars)
 		(* mark all reachable vars as initialized, since we don't exit the block  *)
 		| TBreak | TContinue | TReturn None ->
-			set_all_vars vars
+			set_all_vars ()
 		| TThrow e | TReturn (Some e) ->
-			loop vars e;
-			set_all_vars vars
+			loop e;
+			set_all_vars ()
 		| TFunction tf ->
 			let old = !outside_vars in
 			(* Mark all known variables as "outside" so we can ignore their initialization state within the function.
 			   We cannot use `vars` directly because we still care about initializations the function might make.
 			*)
 			PMap.iter (fun i _ -> outside_vars := IntMap.add i true !outside_vars) !vars;
-			loop vars tf.tf_expr;
+			loop tf.tf_expr;
 			outside_vars := old;
 		| _ ->
-			Type.iter (loop vars) e
+			Type.iter loop e
 	in
-	loop (ref PMap.empty) e;
+	loop e;
 	e
 
 let mark_switch_break_loops e =
@@ -327,25 +328,27 @@ let check_unification ctx e t =
 	end;
 	e
 
-let rec fix_return_dynamic_from_void_function ctx return_is_void e =
-	match e.eexpr with
-	| TFunction fn ->
-		let is_void = ExtType.is_void (follow fn.tf_type) in
-		let body = fix_return_dynamic_from_void_function ctx is_void fn.tf_expr in
-		{ e with eexpr = TFunction { fn with tf_expr = body } }
-	| TReturn (Some return_expr) when return_is_void && t_dynamic == follow return_expr.etype ->
-		let return_pos = { e.epos with pmax = return_expr.epos.pmin - 1 } in
-		let exprs = [
-			fix_return_dynamic_from_void_function ctx return_is_void return_expr;
-			{ e with eexpr = TReturn None; epos = return_pos };
-		] in
-		{ e with
-			eexpr = TMeta (
-				(Meta.MergeBlock, [], null_pos),
-				mk (TBlock exprs) e.etype e.epos
-			);
-		}
-	| _ -> Type.map_expr (fix_return_dynamic_from_void_function ctx return_is_void) e
+let rec fix_return_dynamic_from_void_function return_is_void =
+	let rec loop e = match e.eexpr with
+		| TFunction fn ->
+			let is_void = ExtType.is_void (follow fn.tf_type) in
+			let body = fix_return_dynamic_from_void_function is_void fn.tf_expr in
+			if body == fn.tf_expr then e else { e with eexpr = TFunction { fn with tf_expr = body } }
+		| TReturn (Some return_expr) when return_is_void && t_dynamic == follow return_expr.etype ->
+			let return_pos = { e.epos with pmax = return_expr.epos.pmin - 1 } in
+			let exprs = [
+				loop return_expr;
+				{ e with eexpr = TReturn None; epos = return_pos };
+			] in
+			{ e with
+				eexpr = TMeta (
+					(Meta.MergeBlock, [], null_pos),
+					mk (TBlock exprs) e.etype e.epos
+				);
+			}
+		| _ -> Type.map_expr loop e
+	in
+	loop
 
 let check_abstract_as_value e =
 	let rec loop e =
@@ -967,7 +970,7 @@ let run tctx main before_destruction =
 	List.iter (run_expression_filters (timer_label detail_times ["expr 0"]) tctx filters) new_types;
 	let filters = [
 		"local_statics",LocalStatic.run tctx;
-		"fix_return_dynamic_from_void_function",fix_return_dynamic_from_void_function tctx true;
+		"fix_return_dynamic_from_void_function",fix_return_dynamic_from_void_function true;
 		"check_local_vars_init",check_local_vars_init tctx;
 		"check_abstract_as_value",check_abstract_as_value;
 		"Tre",if defined com Define.AnalyzerOptimize then Tre.run tctx else (fun e -> e);

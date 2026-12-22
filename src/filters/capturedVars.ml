@@ -203,7 +203,7 @@ let captured_vars com e =
 			(*
 				collect variables that are declared in loop but used in subfunctions
 			*)
-			let vars = ref PMap.empty in
+			let vars = ref IntMap.empty in
 			let used = ref PMap.empty in
 			let depth = ref 0 in
 			let rec collect_vars in_loop = function
@@ -224,10 +224,10 @@ let captured_vars com e =
 					(* Java/C# use a special handling for functions with type parmaters *)
 					()
 				| Declare v ->
-					if in_loop then vars := PMap.add v.v_id !depth !vars;
+					if in_loop then vars := IntMap.add v.v_id !depth !vars;
 				| Use v | Assign v ->
 					try
-						let d = PMap.find v.v_id !vars in
+						let d = IntMap.find v.v_id !vars in
 						if d <> !depth then used := PMap.add v.v_id v !used;
 					with Not_found ->
 						()
@@ -237,16 +237,12 @@ let captured_vars com e =
 		| _ ->
 			map_expr out_loop e
 	and all_vars e =
-		let vars = ref PMap.empty in
+		let vars = ref IntMap.empty in
 		let used = ref PMap.empty in
 		let assigned = ref PMap.empty in
 		let depth = ref 0 in
 		let rec collect_vars = function
-		| Block f ->
-			let old = !vars in
-			f collect_vars;
-			vars := old;
-		| Loop f ->
+		| Block f | Loop f ->
 			let old = !vars in
 			f collect_vars;
 			vars := old;
@@ -255,13 +251,13 @@ let captured_vars com e =
 			f collect_vars;
 			decr depth;
 		| Declare v ->
-			vars := PMap.add v.v_id !depth !vars;
+			vars := IntMap.add v.v_id !depth !vars;
 		| Use ({ v_extra = Some({v_params = _ :: _}) })
 		| Assign ({ v_extra = Some({v_params = _ :: _}) }) when com.platform = Cs || (com.platform = Java && not (Common.defined com Define.Jvm)) ->
 			()
 		| Use v ->
 			(try
-				let d = PMap.find v.v_id !vars in
+				let d = IntMap.find v.v_id !vars in
 				if d <> !depth then begin
 					used := PMap.add v.v_id v !used;
 					if has_var_flag v VAssigned then assigned := PMap.add v.v_id v !assigned;
@@ -269,7 +265,7 @@ let captured_vars com e =
 			with Not_found -> ())
 		| Assign v ->
 			(try
-				let d = PMap.find v.v_id !vars in
+				let d = IntMap.find v.v_id !vars in
 				(* different depth - needs wrap *)
 				if d <> !depth then begin
 					used := PMap.add v.v_id v !used;
