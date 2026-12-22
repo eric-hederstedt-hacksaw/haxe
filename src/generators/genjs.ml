@@ -178,29 +178,24 @@ let rec write_vlq buf vlq =
 	Rbuffer.add_char buf base64_digits.[if next > 0 then digit lor 32 else digit];
 	if next > 0 then write_vlq buf next
 
+let base64_vlq buf number =
+	write_vlq buf (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
+
 let encode_mapping smap pos =
 	if smap.print_comma then
 		Rbuffer.add_char smap.mappings ','
 	else
 		smap.print_comma <- true;
 
-	let base64_vlq number =
-		write_vlq smap.mappings (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
-	in
-
-	base64_vlq (smap.output_current_col - smap.output_last_col);
-	base64_vlq (pos.file - smap.source_last_pos.file);
-	base64_vlq (pos.line - smap.source_last_pos.line);
-	base64_vlq (pos.col - smap.source_last_pos.col);
+	base64_vlq smap.mappings (smap.output_current_col - smap.output_last_col);
+	base64_vlq smap.mappings (pos.file - smap.source_last_pos.file);
+	base64_vlq smap.mappings (pos.line - smap.source_last_pos.line);
+	base64_vlq smap.mappings (pos.col - smap.source_last_pos.col);
 
 	smap.source_last_pos <- pos;
 	smap.output_last_col <- smap.output_current_col
 
-let noop () = ()
-
-let add_mapping smap pos =
-	if pos.pmin < 0 then noop else
-
+let add_source_mapping smap pos =
 	let file,lines = match smap.last_source with
 		| Some (name,source) when name == pos.pfile -> source
 		| _ ->
@@ -214,39 +209,45 @@ let add_mapping smap pos =
 			source
 	in
 
-	let pos =
-		let line, col = Lexer.find_line pos.pmin lines in
-		let line = line - 1 in
-		{ file = file; line = line; col = col }
-	in
-
-	if smap.source_last_pos <> pos then begin
-		let old_current_expr = smap.current_expr in
+	let line,col = Lexer.find_line pos.pmin lines in
+	let line = line - 1 in
+	let last = smap.source_last_pos in
+	if last.file <> file || last.line <> line || last.col <> col then begin
+		let pos = {file;line;col} in
 		smap.current_expr <- Some pos;
-		encode_mapping smap pos;
-		(fun () -> smap.current_expr <- old_current_expr)
-	end else
-		noop
+		encode_mapping smap pos
+	end
 
+(* Return the enclosing mapping directly instead of allocating a closure to restore it. *)
 let add_mapping ctx e =
-	Option.map_default (fun smap -> add_mapping smap e.epos) noop ctx.smap
+	match ctx.smap with
+	| None -> None
+	| Some smap ->
+		let old = smap.current_expr in
+		if e.epos.pmin >= 0 then add_source_mapping smap e.epos;
+		old
+
+let restore_mapping ctx old =
+	match ctx.smap with
+	| None -> ()
+	| Some smap -> smap.current_expr <- old
+
+let rec scan_newlines smap str from =
+	match String.index_from_opt str from '\n' with
+	| None ->
+		smap.output_current_col <- smap.output_current_col + (String.length str - from)
+	| Some i ->
+		Rbuffer.add_char smap.mappings ';';
+		smap.output_last_col <- 0;
+		smap.output_current_col <- 0;
+		smap.print_comma <- false;
+		(match smap.current_expr with None -> () | Some pos -> encode_mapping smap pos);
+		scan_newlines smap str (i + 1)
 
 let handle_newlines ctx str =
-	Option.may (fun smap ->
-		let rec loop from =
-			try begin
-				let next = String.index_from str from '\n' + 1 in
-				Rbuffer.add_char smap.mappings ';';
-				smap.output_last_col <- 0;
-				smap.output_current_col <- 0;
-				smap.print_comma <- false;
-				Option.may (encode_mapping smap) smap.current_expr;
-				loop next
-			end with Not_found ->
-				smap.output_current_col <- smap.output_current_col + (String.length str - from);
-		in
-		loop 0
-	) ctx.smap
+	match ctx.smap with
+	| None -> ()
+	| Some smap -> scan_newlines smap str 0
 
 let flush ctx =
 	let chan =
@@ -608,7 +609,7 @@ and add_objectdecl_parens e =
 	loop e
 
 and gen_expr ctx e =
-	let clear_mapping = add_mapping ctx e in
+	let mapping = add_mapping ctx e in
 	(match e.eexpr with
 	| TConst c -> gen_constant ctx e.epos c
 	| TLocal v -> spr ctx (ident v.v_name)
@@ -906,7 +907,7 @@ and gen_expr ctx e =
 	| TIdent s ->
 		spr ctx s
 	);
-	clear_mapping ()
+	restore_mapping ctx mapping
 
 and gen_function ?(keyword="function") ctx f pos =
 	let old = ctx.in_value, ctx.in_loop in
@@ -973,7 +974,7 @@ and gen_block_element ?(newline_after=false) ?(keep_blocks=false) ctx e =
 		if newline_after then newline ctx
 
 and gen_value ctx e =
-	let clear_mapping = add_mapping ctx e in
+	let mapping = add_mapping ctx e in
 	let assign e =
 		mk (TBinop (Ast.OpAssign,
 			mk (TLocal (match ctx.in_value with None -> die "" __LOC__ | Some v -> v)) t_dynamic e.epos,
@@ -1087,7 +1088,7 @@ and gen_value ctx e =
 			List.map (fun (v,e) -> v, block (assign e)) catchs
 		)) e.etype e.epos);
 		v());
-	clear_mapping ()
+	restore_mapping ctx mapping
 
 and gen_syntax ctx meth args pos =
 	match meth, args with
@@ -1795,7 +1796,7 @@ let alloc_ctx com es_version =
 				sources = DynArray.create();
 				sources_hash = Hashtbl.create 0;
 				last_source = None;
-				mappings = Rbuffer.create 16;
+				mappings = Rbuffer.create 16000;
 				current_expr = None;
 			}
 		else
