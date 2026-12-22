@@ -361,18 +361,27 @@ let apply_params ?stack cparams params t =
 	match cparams with
 	| [] -> t
 	| _ ->
-	let rec loop l1 l2 =
-		match l1, l2 with
-		| [] , [] -> []
-		| {ttp_type = TLazy f} as tp :: l1, _ -> loop ({tp with ttp_type = lazy_type f} :: l1) l2
-		| tp :: l1 , t2 :: l2 -> (tp.ttp_type,t2) :: loop l1 l2
+	(* Resolve lazy parameters before substitution, but reuse the original
+	   parameter lists when their types are already available. *)
+	let rec prepare cparams params =
+		match cparams,params with
+		| [],[] -> []
+		| ({ttp_type = TLazy f} as tp) :: rest,_ ->
+			prepare ({tp with ttp_type = lazy_type f} :: rest) params
+		| tp :: rest,_ :: args ->
+			let rest' = prepare rest args in
+			if rest' == rest then cparams else tp :: rest'
 		| _ -> die "" __LOC__
 	in
-	let subst = loop cparams params in
+	let cparams = prepare cparams params in
 	let rec loop t =
-		try
-			List.assq t subst
-		with Not_found ->
+		lookup t cparams params
+	and lookup t cparams args =
+		match cparams,args with
+		| tp :: rest,arg :: args ->
+			if tp.ttp_type == t then arg else lookup t rest args
+		| _ -> apply t
+	and apply t =
 		match t with
 		| TMono r ->
 			(match r.tm_type with
