@@ -259,21 +259,24 @@ module Monomorph = struct
 		m.tm_type <- None
 
 	let spawn_constrained_monos map params =
-		let checks = DynArray.create () in
+		if params = [] then [] else
+		let checks = ref [] in
 		let monos = List.map (fun tp ->
 			let mono = create () in
 			begin match follow tp.ttp_type with
 				| TInst ({ cl_kind = KTypeParameter constr; cl_path = path },_) when constr <> [] ->
-					DynArray.add checks (mono,constr,s_type_path path)
+					checks := (mono,constr,s_type_path path) :: !checks
 				| _ ->
 					()
 			end;
 			TMono mono
 		) params in
-		let map t = map (apply_params params monos t) in
-		DynArray.iter (fun (mono,constr,path) ->
-			List.iter (fun t -> constrain_to_type mono (Some path) (map t)) constr
-		) checks;
+		if !checks <> [] then begin
+			let map t = map (apply_params params monos t) in
+			List.iter (fun (mono,constr,path) ->
+				List.iter (fun t -> constrain_to_type mono (Some path) (map t)) constr
+			) (List.rev !checks)
+		end;
 		monos
 
 end
@@ -483,17 +486,27 @@ let rec_stack stack value fcheck frun ferror =
 let rec_stack_default stack value fcheck frun def =
 	if not (rec_stack_exists fcheck stack) then rec_stack_loop stack value frun () else def
 
+(* Both equality and variance report the first failing parameter, starting at 1. *)
+let rec check_type_params check a b i tl1 tl2 =
+	match tl1,tl2 with
+	| [],[] -> ()
+	| t1 :: tl1,t2 :: tl2 ->
+		(try check t1 t2 with Unify_error l ->
+			error (cannot_unify a b :: Invariant_parameter i :: l));
+		check_type_params check a b (i + 1) tl1 tl2
+	| _ -> invalid_arg "List.iter2"
+
 let rec type_eq uctx a b =
-	let param = uctx.equality_kind in
-	let can_follow t = match param with
+	let can_follow param t = match param with
 		| EqCoreType -> false
 		| EqDoNotFollowNull -> not (is_explicit_null t)
 		| _ -> true
 	in
-	let can_follow_abstract ab = uctx.equality_underlying && match ab.a_this with
+	let can_follow_abstract uctx ab = uctx.equality_underlying && match ab.a_this with
 		| TAbstract (ab',_) -> ab' != ab
 		| _ -> true
 	in
+	let param = uctx.equality_kind in
 	if a == b then
 		()
 	else match a , b with
@@ -523,11 +536,11 @@ let rec type_eq uctx a b =
 		type_eq uctx a t
 	| TType (t1,tl1), TType (t2,tl2) when (t1 == t2 || (param = EqCoreType && t1.t_path = t2.t_path)) && List.length tl1 = List.length tl2 ->
 		type_eq_params uctx a b tl1 tl2
-	| TType (t,tl) , _ when can_follow a ->
+	| TType (t,tl) , _ when can_follow param a ->
 		rec_stack eq_stack (a,b) (fast_eq_pair (a,b))
 			(fun() -> try_apply_params_rec t.t_params tl t.t_type (fun a -> type_eq uctx a b))
 			(fun l -> error (cannot_unify a b :: l))
-	| _ , TType (t,tl) when can_follow b ->
+	| _ , TType (t,tl) when can_follow param b ->
 		rec_stack eq_stack (a,b) (fast_eq_pair (a,b))
 			(fun() -> try_apply_params_rec t.t_params tl t.t_type (type_eq uctx a))
 			(fun l -> error (cannot_unify a b :: l))
@@ -553,9 +566,9 @@ let rec type_eq uctx a b =
 		)
 	| TAbstract (a1,tl1) , TAbstract (a2,tl2) when a1 == a2 || (param = EqCoreType && a1.a_path = a2.a_path) ->
 		type_eq_params uctx a b tl1 tl2
-	| TAbstract (ab,tl) , _ when can_follow_abstract ab ->
+	| TAbstract (ab,tl) , _ when can_follow_abstract uctx ab ->
 		type_eq uctx (apply_params ab.a_params tl ab.a_this) b
-	| _ , TAbstract (ab,tl) when can_follow_abstract ab ->
+	| _ , TAbstract (ab,tl) when can_follow_abstract uctx ab ->
 		type_eq uctx a (apply_params ab.a_params tl ab.a_this)
 	| TAnon a1, TAnon a2 ->
 		(try
@@ -587,15 +600,8 @@ let rec type_eq uctx a b =
 		error [cannot_unify a b]
 
 and type_eq_params uctx a b tl1 tl2 =
-	let i = ref 0 in
-	List.iter2 (fun t1 t2 ->
-		incr i;
-		try
-			type_eq uctx t1 t2
-		with Unify_error l ->
-			let err = cannot_unify a b in
-			error (err :: (Invariant_parameter !i) :: l)
-		) tl1 tl2
+	if tl1 != tl2 then
+		check_type_params (type_eq uctx) a b 1 tl1 tl2
 
 let type_iseq uctx a b =
 	try
@@ -682,6 +688,8 @@ let rec unify (uctx : unification_context) a b =
 		unify_to {uctx with allow_transitive_cast = false} a b ab tl
 	| TAbstract (a1,tl1) , TAbstract (a2,tl2) ->
 		unify_abstracts uctx a b a1 tl1 a2 tl2
+	| TInst (c1,tl1) , TInst (c2,tl2) when c1 == c2 ->
+		unify_type_params uctx a b tl1 tl2
 	| TInst (c1,tl1) , TInst (c2,tl2) ->
 		let rec loop c tl =
 			if c == c2 then begin
@@ -945,7 +953,7 @@ and get_abstract_context uctx a b ab =
 		error [cannot_unify a b]
 
 and get_nested_context uctx =
-	{uctx with allow_abstract_cast = true}
+	if uctx.allow_abstract_cast then uctx else {uctx with allow_abstract_cast = true}
 
 and unifies_with_abstract uctx a b f =
 	rec_stack_default abstract_cast_stack (a,b) (fast_eq_pair (a,b)) (fun() ->
@@ -1083,16 +1091,11 @@ and unify_with_variance uctx f t1 t2 =
 		fail()
 
 and unify_type_params uctx a b tl1 tl2 =
-	let uctx = get_nested_context uctx in
-	let i = ref 0 in
-	List.iter2 (fun t1 t2 ->
-		incr i;
-		try
-			with_variance uctx (type_eq {uctx with equality_kind = EqRightDynamic}) t1 t2
-		with Unify_error l ->
-			let err = cannot_unify a b in
-			error (err :: (Invariant_parameter !i) :: l)
-	) tl1 tl2
+	if tl1 != tl2 then begin
+		let uctx = get_nested_context uctx in
+		let check = with_variance uctx (type_eq {uctx with equality_kind = EqRightDynamic}) in
+		check_type_params check a b 1 tl1 tl2
+	end
 
 and with_variance uctx f t1 t2 =
 	try
