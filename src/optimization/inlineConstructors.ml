@@ -108,6 +108,19 @@ and inline_object_field =
 	| IOFNone
 
 let inline_constructors ctx original_e =
+	let inlineable_ctor c = match c.cl_constructor with
+		| Some ({cf_expr = Some {eexpr = TFunction _}} as cf) -> needs_inline ctx (Some c) cf
+		| _ -> false
+	in
+	let rec check_for_ctors e = match e.eexpr with
+		| TObjectDecl _ | TArrayDecl _ | TMeta((Meta.Inline,_,_),{eexpr = TNew _}) ->
+			true
+		| TNew(c,_,_) when inlineable_ctor c ->
+			true
+		| _ ->
+			Type.check_expr check_for_ctors e
+	in
+	if not (check_for_ctors original_e) then original_e else
 	let inline_objs = ref IntMap.empty in
 	let vars = ref IntMap.empty in
 	let scoped_ivs = ref [] in
@@ -199,69 +212,43 @@ let inline_constructors ctx original_e =
 	let curr_io_id = ref 0 in
 
 	(*
-		check_for_ctors
-		Returns true if there are any potential inline objects in the expression.
-		It is used to save work before running mark_ctors and analyze_aliases.
-	*)
-	let rec check_for_ctors ?(force_inline=false) e =
-		let is_ctor, is_meta_inline = match e.eexpr, force_inline with
-			| TMeta((Meta.Inline,_,_),_), _ ->
-				false, true
-			| TObjectDecl _, _
-			| TArrayDecl _, _
-			| TNew _, true ->
-				true, false
-			| TNew({ cl_constructor = Some ({cf_kind = Method MethInline; cf_expr = Some ({eexpr = TFunction _})} as cf)} as c,_,_), _ ->
-				needs_inline ctx (Some c) cf, false
-			| _ -> false, false
-		in
-		is_ctor || Type.check_expr (check_for_ctors ~force_inline:is_meta_inline) e
-	in
-	(*
 		mark_ctors
 		Finds all instances of potential inline objects in an expression and wraps them with metadata @:inlineObject(id).
 		The id is incremented each time and is used later in the final_map phase to identify the correct inline_object.
 	*)
-	let rec mark_ctors ?(force_inline=false) e : texpr =
-		match e.eexpr with
-			| TMeta((Meta.InlineConstructorArgument _,_,_),_) -> e
-			| _ ->
-				let is_meta_inline = match e.eexpr with (TMeta((Meta.Inline,_,_),e)) -> true | _ -> false in
-				let e = Type.map_expr (mark_ctors ~force_inline:is_meta_inline) e in
-				let mark() =
-					incr curr_io_id;
-					let id_expr = (EConst(Int (string_of_int !curr_io_id, None)), e.epos) in
-					let meta = (Meta.InlineObject, [id_expr], e.epos) in
-					mk (TMeta(meta, e)) e.etype e.epos
-				in
-				match e.eexpr, force_inline with
-					| TObjectDecl _, _
-					| TArrayDecl _, _
-					| TNew _, true ->
-						mark()
-					| TNew({ cl_constructor = Some ({cf_kind = Method MethInline; cf_expr = Some ({eexpr = TFunction _})} as cf)} as c,_,_), _ ->
-						if needs_inline ctx (Some c) cf then mark()
-						else e
-					| _ -> e
+	let mark e =
+		incr curr_io_id;
+		let id_expr = (EConst(Int (string_of_int !curr_io_id, None)), e.epos) in
+		let meta = (Meta.InlineObject, [id_expr], e.epos) in
+		mk (TMeta(meta, e)) e.etype e.epos
+	in
+	let rec mark_ctors e = match e.eexpr with
+		| TMeta((Meta.InlineConstructorArgument _,_,_),_) -> e
+		| TMeta((Meta.Inline,_,_),{eexpr = TNew _}) ->
+			Type.map_expr (fun e -> mark (Type.map_expr mark_ctors e)) e
+		| TObjectDecl _ | TArrayDecl _ -> mark (Type.map_expr mark_ctors e)
+		| TNew(c,_,_) when inlineable_ctor c -> mark (Type.map_expr mark_ctors e)
+		| _ -> Type.map_expr mark_ctors e
 	in
 
 	(*
-		analyze_aliases is the main work-horse of the constructor inliner analysis.
+		analyze_constructor is the main work-horse of the constructor inliner analysis.
 		It runs recursively over all expressions, it must do so in code execution order.
 		The expression being analyzed should have been processed with mark_ctors before hand.
 
 		returns: Some(inline variable) if the expression being analyzed returns an inline variable. None otherwise.
 
-		seen_ctors: used to avoid infinite constructor inlining loops.
+		seen_ctors: used to avoid infinite constructor inlining loops. Share the analysis
+		helpers until entering an inlined constructor changes this list.
 
-		captured: Wether the caller is ready to accept an inline variable. If analysis results in an inline
+		captured: Whether the caller is ready to accept an inline variable. If analysis results in an inline
 		variable and this argument is false then the inline variable must be cancelled before returning.
 
-		is_lvalue: Wether the expression being analyzed is on the left side of an assignment.
+		is_lvalue: Whether analyze_expr is on the left side of an assignment.
 
-		e: The expression to analyze
+		root: The expression to analyze
 	*)
-	let rec analyze_aliases (seen_ctors:tclass_field list) (captured:bool) (is_lvalue:bool) (e:texpr) : inline_var option =
+	let rec analyze_constructor (seen_ctors:tclass_field list) captured root =
 		let mk_io ?(has_untyped=false) (iok : inline_object_kind) (id:int) (expr:texpr) : inline_object =
 			let io = {
 				io_kind = iok;
@@ -278,9 +265,6 @@ let inline_constructors ctx original_e =
 			inline_objs := IntMap.add id io !inline_objs;
 			io
 		in
-		let analyze_aliases_in_lvalue e = analyze_aliases seen_ctors captured true e in
-		let analyze_aliases_in_ctor cf captured e = analyze_aliases (cf::seen_ctors) captured false e in
-		let analyze_aliases captured e = analyze_aliases seen_ctors captured false e in
 		let get_io_inline_method io fname =
 			begin match io.io_kind with
 			| IOKCtor(ctor) ->
@@ -299,7 +283,9 @@ let inline_constructors ctx original_e =
 			| _ -> None
 			end
 		in
-		let handle_field_case ?(captured=false) ?(is_lvalue=false) efield ethis fname validate_io : inline_object_field =
+		let rec analyze_aliases captured e = analyze_expr captured false e
+		and analyze_uncaptured e = ignore(analyze_aliases false e)
+		and handle_field_case ~captured ~is_lvalue efield ethis fname validate_io : inline_object_field =
 			begin match analyze_aliases true ethis with
 			| Some({iv_state = IVSAliasing io} as iv) when validate_io io ->
 				begin match get_io_inline_method io fname with
@@ -336,22 +322,19 @@ let inline_constructors ctx original_e =
 			| _ ->
 				IOFNone
 			end
-		in
-		let handle_field_case_no_methods efield ethis fname validate_io = match handle_field_case ~captured:captured ~is_lvalue:is_lvalue efield ethis fname validate_io with
+		and handle_field_case_no_methods captured is_lvalue efield ethis fname validate_io =
+			match handle_field_case ~captured ~is_lvalue efield ethis fname validate_io with
 			| IOFInlineMethod(io,_,_,_,_,_) -> cancel_io io efield.epos; None
 			| IOFInlineVar(iv) -> Some(iv)
 			| IOFNone -> None
-		in
-		let handle_default_case e =
+		and handle_default_case e =
 			let old = !scoped_ivs in
 			scoped_ivs := [];
-			let f e = ignore(analyze_aliases false e) in
-			Type.iter f e;
+			Type.iter analyze_uncaptured e;
 			List.iter (fun iv -> iv.iv_closed <- true) !scoped_ivs;
 			scoped_ivs := old;
 			None
-		in
-		let analyze_call_args call_args =
+		and analyze_call_args call_args =
 			let rec loop (vs, es) el = match el with
 				| e :: el ->
 					begin match e.eexpr with
@@ -367,8 +350,7 @@ let inline_constructors ctx original_e =
 				| [] -> vs, (List.rev es)
 			in
 			loop ([],[]) call_args
-		in
-		let handle_inline_object_case (io_id:int) (force_inline:bool) (e:texpr) =
+		and handle_inline_object_case captured (io_id:int) (force_inline:bool) (e:texpr) =
 			match e.eexpr, e.etype with
 			| TNew({ cl_constructor = Some ({cf_expr = Some ({eexpr = TFunction tf})} as cf)} as c,tl,pl),_
 				when captured && not (List.memq cf seen_ctors) ->
@@ -398,7 +380,7 @@ let inline_constructors ctx original_e =
 						in loop c tl;
 						let iv = add v IVKLocal in
 						set_iv_alias iv io;
-						ignore(analyze_aliases_in_ctor cf true io.io_expr);
+						ignore(analyze_constructor (cf :: seen_ctors) true io.io_expr);
 						Some iv
 					| _ ->
 						List.iter (fun v -> cancel_v v v.v_pos) argvs;
@@ -440,14 +422,13 @@ let inline_constructors ctx original_e =
 				Some iv
 			| _ ->
 				handle_default_case e
-		in
-		match e.eexpr with
+		and analyze_expr captured is_lvalue e : inline_var option = match e.eexpr with
 		| TMeta((Meta.Inline,_,_),{eexpr = TMeta((Meta.InlineObject, [(EConst(Int (id_str, None)), _)], _), e)}) ->
 			let io_id = int_of_string id_str in
-			handle_inline_object_case io_id true e
+			handle_inline_object_case captured io_id true e
 		| TMeta((Meta.InlineObject, [(EConst(Int (id_str, None)), _)], _), e) ->
 			let io_id = int_of_string id_str in
-			handle_inline_object_case io_id false e
+			handle_inline_object_case captured io_id false e
 		| TVar(v,None) -> ignore(add v IVKLocal); None
 		| TVar(v,Some rve) ->
 			begin match analyze_aliases true rve with
@@ -458,7 +439,7 @@ let inline_constructors ctx original_e =
 			end;
 			None
 		| TBinop(OpAssign, lve, rve) ->
-			begin match analyze_aliases_in_lvalue lve with
+			begin match analyze_expr captured true lve with
 			| Some({iv_state = IVSUnassigned} as iv) ->
 				begin match analyze_aliases true rve with
 				| Some({iv_state = IVSAliasing(io)}) ->
@@ -471,15 +452,17 @@ let inline_constructors ctx original_e =
 			| _ -> ignore(analyze_aliases false rve); None
 			end
 		| TField(ethis, fa) ->
-			handle_field_case_no_methods e ethis (field_name fa) (fun _ -> true)
+			handle_field_case_no_methods captured is_lvalue e ethis (field_name fa) (fun _ -> true)
 		| TArray(ethis,{eexpr = TConst (TInt i)}) ->
 			let i = Int32.to_int i in
 			let validate_io io = match io.io_kind with IOKArray(l) when i >= 0 && i < l -> true | _ -> false in
-			handle_field_case_no_methods e ethis (int_field_name i) validate_io
+			handle_field_case_no_methods captured is_lvalue e ethis (int_field_name i) validate_io
 		| TLocal(v) when v.v_id < 0 ->
 			let iv = get_iv v.v_id in
 			if iv.iv_closed || not captured then cancel_iv iv e.epos;
 			Some iv
+		| TLocal _ | TConst _ | TTypeExpr _ | TIdent _ | TBreak | TContinue ->
+			None
 		| TBlock(el) ->
 			let rec loop = function
 				| [e] -> analyze_aliases captured e
@@ -497,7 +480,7 @@ let inline_constructors ctx original_e =
 			analyze_aliases captured e
 		| TCall(({eexpr=TField(ethis,fa)} as efield),call_args) ->
 			let fname = field_name fa in
-			let fiv = handle_field_case efield ethis fname (fun _ -> true) in
+			let fiv = handle_field_case ~captured:false ~is_lvalue:false efield ethis fname (fun _ -> true) in
 			begin match fiv with
 			| IOFInlineMethod(io,io_var,c,tl,cf,tf) ->
 				let argvs, pl = analyze_call_args call_args in
@@ -529,16 +512,18 @@ let inline_constructors ctx original_e =
 				end
 			| IOFInlineVar(iv) ->
 				cancel_iv iv e.epos;
-				List.iter (fun ca -> ignore(analyze_aliases false ca)) call_args;
+				List.iter analyze_uncaptured call_args;
 				None
 			| IOFNone ->
-				List.iter (fun ca -> ignore(analyze_aliases false ca)) call_args;
+				List.iter analyze_uncaptured call_args;
 				None
 			end
 		| TFunction tf ->
 			analyze_aliases true tf.tf_expr
 		| _ ->
 			handle_default_case e
+		in
+		analyze_aliases captured root
 	in
 	let rec get_iv_var_decls (iv:inline_var) : texpr list =
 		match iv with
@@ -700,9 +685,8 @@ let inline_constructors ctx original_e =
 			end
 		| _ -> default_case e
 	in
-	if not (check_for_ctors original_e) then original_e else
 	let e = mark_ctors original_e in
-	ignore(analyze_aliases [] false false e);
+	ignore(analyze_constructor [] false e);
 	if IntMap.for_all (fun _ io -> io.io_cancelled) !inline_objs then begin
 		IntMap.iter (fun _ iv -> let v = iv.iv_var in if v.v_id < 0 then v.v_id <- -v.v_id ) !vars;
 		original_e

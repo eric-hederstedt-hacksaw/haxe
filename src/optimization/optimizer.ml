@@ -114,11 +114,11 @@ let sanitize_expr com e =
 			let p2, _ = standard_precedence op2 in
 			left1 && p1 <= p2
 		in
-		let rec loop ee left =
+		let rec loop op ee left =
 			match ee.eexpr with
 			| TBinop (op2,_,_) -> if left then not (swap op2 op) else swap op op2
 			| TIf _ -> if left then not (swap (OpAssignOp OpAssign) op) else swap op (OpAssignOp OpAssign)
-			| TCast (e,None) | TMeta (_,e) -> loop e left
+			| TCast (e,None) | TMeta (_,e) -> loop op e left
 			| TConst (TInt i) when not left ->
 				(match op with
 					| OpAdd | OpSub -> (Int32.to_int i) < 0
@@ -131,9 +131,9 @@ let sanitize_expr com e =
 				)
 			| _ -> false
 		in
-		let e1 = if loop e1 true then parent e1 else e1 in
-		let e2 = if loop e2 false then parent e2 else e2 in
-		{ e with eexpr = TBinop (op,e1,e2) }
+		let e1' = if loop op e1 true then parent e1 else e1 in
+		let e2' = if loop op e2 false then parent e2 else e2 in
+		if e1' == e1 && e2' == e2 then e else { e with eexpr = TBinop (op,e1',e2') }
 	| TUnop (Not,Prefix,{ eexpr = (TUnop (Not,Prefix,e1)) | (TParenthesis { eexpr = TUnop (Not,Prefix,e1) }) })
 		when ExtType.is_bool (Abstract.follow_with_abstracts_without_null e1.etype) ->
 		e1
@@ -146,7 +146,8 @@ let sanitize_expr com e =
 			| TCast (e,None) | TMeta (_, e) -> loop e
 			| _ -> e1
 		in
-		{ e with eexpr = TUnop (op,mode,loop e1)}
+		let e1' = loop e1 in
+		if e1' == e1 then e else { e with eexpr = TUnop (op,mode,e1') }
 	| TIf (e1,e2,eelse) ->
 		let e1 = parent e1 in
 		let e2 = (if (eelse <> None && has_if e2) || (match e2.eexpr with TIf _ -> true | _ -> false) then block e2 else complex e2) in
@@ -160,7 +161,7 @@ let sanitize_expr com e =
 		let e2 = complex e2 in
 		{ e with eexpr = TFor (v,e1,e2) }
 	| TFunction f ->
-		let f = (match f.tf_expr.eexpr with
+		let f' = (match f.tf_expr.eexpr with
 			| TBlock exprs ->
 				if ExtType.is_void (follow f.tf_type) then
 					match List.rev exprs with
@@ -170,7 +171,7 @@ let sanitize_expr com e =
 					f
 			| _ -> { f with tf_expr = block f.tf_expr }
 		) in
-		{ e with eexpr = TFunction f }
+		if f' == f then e else { e with eexpr = TFunction f' }
 	| TCall (e2,args) ->
 		if need_parent e2 then { e with eexpr = TCall(parent e2,args) } else e
 	| TEnumParameter (e2,ef,i) ->
@@ -193,7 +194,7 @@ let sanitize_expr com e =
 	| _ ->
 		e
 
-let reduce_expr com e =
+let reduce_expr e =
 	match e.eexpr with
 	| TSwitch (_,cases,_) ->
 		List.iter (fun (cl,_) ->
@@ -204,21 +205,24 @@ let reduce_expr com e =
 			) cl
 		) cases;
 		e
+	| TBlock [ec] -> ec
 	| TBlock l ->
+		(* Only rebuild blocks containing a non-final no-op. *)
+		let keep e = match e.eexpr with
+			| TConst _ | TBlock [] | TObjectDecl [] -> false
+			| _ -> true
+		in
+		let rec unchanged = function
+			| [] | [_] -> true
+			| e :: rest -> keep e && unchanged rest
+		in
+		if unchanged l then e else
 		(match List.rev l with
 		| [] -> e
 		| ec :: l ->
-			(* remove all no-ops : not-final constants in blocks *)
-			match List.filter (fun e -> match e.eexpr with
-				| TConst _
-				| TBlock []
-				| TObjectDecl [] ->
-					false
-				| _ ->
-					true
-			) l with
+			match List.filter keep l with
 			| [] -> ec
-			| l -> { e with eexpr = TBlock (List.rev (ec :: l)) })
+			| l -> { e with eexpr = TBlock (List.rev_append l [ec]) })
 	| TParenthesis ec ->
 		{ ec with epos = e.epos }
 	| TTry (e,[]) ->
@@ -226,8 +230,15 @@ let reduce_expr com e =
 	| _ ->
 		e
 
-let rec sanitize com e =
-	sanitize_expr com (reduce_expr com (Type.map_expr (sanitize com) e))
+let map_and_sanitize com reduce =
+	let rec loop e = match e.eexpr with
+		| TConst TNull -> sanitize_expr com e
+		| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TBreak | TContinue -> e
+		| _ -> sanitize_expr com (reduce loop (Type.map_expr loop e))
+	in
+	loop
+
+let sanitize com = map_and_sanitize com (fun _ e -> reduce_expr e)
 
 (* ---------------------------------------------------------------------- *)
 (* REDUCE *)
@@ -336,9 +347,8 @@ let reduce_control_flow com e = match e.eexpr with
 
 let inline_stack = new_rec_stack()
 
-let rec reduce_loop ctx e =
-	let e = Type.map_expr (reduce_loop ctx) e in
-	sanitize_expr ctx.com (match e.eexpr with
+let reduce_node ctx loop e =
+	match e.eexpr with
 	| TCall(e1,el) ->
 		begin match Texpr.skip e1 with
 			| { eexpr = TFunction func } as ef ->
@@ -347,8 +357,8 @@ let rec reduce_loop ctx e =
 				let rt = (match follow ef.etype with TFun (_,rt) -> rt | _ -> die "" __LOC__) in
 				let inl = (try type_inline ctx cf func ethis el rt None e.epos ~self_calling_closure:true false with Error (Custom _,_,_) -> None) in
 				(match inl with
-				| None -> reduce_expr ctx e
-				| Some e -> reduce_loop ctx e)
+				| None -> e
+				| Some e -> loop e)
 			| {eexpr = TField(ef,(FStatic(cl,cf) | FInstance(cl,_,cf)))} when needs_inline ctx (Some cl) cf && not (rec_stack_memq cf inline_stack) ->
 				begin match cf.cf_expr with
 				| Some {eexpr = TFunction tf} ->
@@ -356,21 +366,23 @@ let rec reduce_loop ctx e =
 					let rt = (match follow e1.etype with TFun (_,rt) -> rt | _ -> die "" __LOC__) in
 					let inl = (try type_inline ctx cf tf ef el rt config e.epos false with Error (Custom _,_,_) -> None) in
 					(match inl with
-					| None -> reduce_expr ctx e
+					| None -> e
 					| Some e ->
-						rec_stack_default inline_stack cf (fun cf' -> cf' == cf) (fun () -> reduce_loop ctx e) e)
+						rec_stack_default inline_stack cf (fun cf' -> cf' == cf) (fun () -> loop e) e)
 				| _ ->
-					reduce_expr ctx e
+					e
 				end
 			| { eexpr = TField ({ eexpr = TTypeExpr (TClassDecl c) },field) } ->
 				(match api_inline ctx c (field_name field) el e.epos with
-				| None -> reduce_expr ctx e
-				| Some e -> reduce_loop ctx e)
+				| None -> e
+				| Some e -> loop e)
 			| _ ->
-				reduce_expr ctx e
+				e
 		end
 	| _ ->
-		reduce_expr ctx (reduce_control_flow ctx.com e))
+		reduce_expr (reduce_control_flow ctx.com e)
+
+let reduce_loop ctx = map_and_sanitize ctx.com (reduce_node ctx)
 
 let reduce_expression ctx e =
 	if ctx.com.foptimize then
