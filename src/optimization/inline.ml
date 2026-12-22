@@ -202,9 +202,15 @@ let api_inline ctx c field params p =
 	| _ ->
 		api_inline2 ctx.com c field params p
 
+type var_inline_kind =
+	| VIInline of texpr
+	| VIInlineIfCalled of texpr
+	| VIDoNotInline
+
 type in_local = {
-	i_var : tvar;
 	i_subst : tvar;
+	mutable i_replacement : var_inline_kind;
+	mutable i_mapped : int;
 	i_abstract_this : bool;
 	mutable i_captured : bool;
 	mutable i_write : bool;
@@ -214,10 +220,18 @@ type in_local = {
 	mutable i_default_value : texpr option;
 }
 
-type var_inline_kind =
-	| VIInline
-	| VIInlineIfCalled
-	| VIDoNotInline
+let make_in_local v subst = {
+	i_subst = subst;
+	i_replacement = VIDoNotInline;
+	i_mapped = 0;
+	i_abstract_this = Meta.has Meta.This v.v_meta;
+	i_captured = false;
+	i_write = false;
+	i_called = 0;
+	i_force_temp = false;
+	i_read = 0;
+	i_default_value = None;
+}
 
 let inline_default_config cf t =
 	(* type substitution on both class and function type parameters *)
@@ -306,17 +320,7 @@ class inline_state ctx ethis params cf f p = object(self)
 			let name = Option.default v.v_name (get_meta_string v.v_meta Meta.RealPath) in
 			let v' = alloc_var (match v.v_kind with VUser _ -> VInlined | k -> k) name v.v_type v.v_pos in
 			v'.v_extra <- v.v_extra;
-			let i = {
-				i_var = v;
-				i_subst = v';
-				i_abstract_this = Meta.has Meta.This v.v_meta;
-				i_captured = false;
-				i_write = false;
-				i_called = 0;
-				i_force_temp = false;
-				i_read = 0;
-				i_default_value = None;
-			} in
+			let i = make_in_local v v' in
 			i.i_subst.v_meta <- List.filter (fun (m,_,_) -> m <> Meta.This) v.v_meta;
 			Hashtbl.add locals v.v_id i;
 			Hashtbl.add locals i.i_subst.v_id i;
@@ -326,17 +330,7 @@ class inline_state ctx ethis params cf f p = object(self)
 		let l = try
 			Hashtbl.find locals v.v_id
 		with Not_found ->
-			{
-				i_var = v;
-				i_subst = v;
-				i_abstract_this = Meta.has Meta.This v.v_meta;
-				i_captured = false;
-				i_write = false;
-				i_called = 0;
-				i_force_temp = false;
-				i_read = 0;
-				i_default_value = None;
-			}
+			make_in_local v v
 		in
 		if _in_local_fun then l.i_captured <- true;
 		l
@@ -346,7 +340,7 @@ class inline_state ctx ethis params cf f p = object(self)
 			if variables are not written and used with a const value, let's substitute
 			with the actual value, either create a temp var
 		*)
-		let subst = ref PMap.empty in
+		let has_subst = ref false in
 		let is_constant e =
 			let rec loop e =
 				match e.eexpr with
@@ -381,48 +375,36 @@ class inline_state ctx ethis params cf f p = object(self)
 				typing_error "Cannot modify the abstract value, store it into a local first" p;
 		in
 		let vars = List.fold_left (fun acc (i,e) ->
-			let accept vik =
-				subst := PMap.add i.i_subst.v_id (vik,e) !subst;
-				acc
+			let replacement =
+				if i.i_abstract_this && i.i_write then begin
+					check_write e;
+					VIInline e
+				end else if i.i_force_temp || (i.i_captured && not (is_constant e)) then
+					VIDoNotInline
+				else match e.eexpr with
+					| TLocal _ when i.i_abstract_this -> VIInline e
+					| TConst TNull -> VIDoNotInline
+					| TLocal _ | TConst _ ->
+						if not i.i_write then VIInline e else VIDoNotInline
+					| TFunction _ ->
+						if i.i_write then typing_error "Cannot modify a closure parameter inside inline method" p;
+						if i.i_read <= 1 then VIInline e else VIInlineIfCalled e
+					| _ ->
+						if not i.i_write && (i.i_read + i.i_called) <= 1 then VIInline e else VIDoNotInline
 			in
-			let reject () =
-				(* mark the replacement local for the analyzer *)
+			if replacement <> VIDoNotInline then begin
+				i.i_replacement <- replacement;
+				has_subst := true
+			end;
+			match replacement with
+			| VIInline _ -> acc
+			| VIInlineIfCalled _ | VIDoNotInline ->
+				(* A closure read more than once still needs a local for non-call uses. *)
 				if (i.i_read + i.i_called) <= 1 && not i.i_write then
 					i.i_subst.v_kind <- VGenerated;
 				(i.i_subst,Some e) :: acc
-			in
-			if i.i_abstract_this && i.i_write then begin
-				check_write e;
-				accept VIInline
-			end else if i.i_force_temp || (i.i_captured && not (is_constant e)) then
-				reject()
-			else begin
-				let vik = match e.eexpr with
-					| TLocal _ when i.i_abstract_this -> VIInline
-					| TConst TNull -> VIDoNotInline
-					| TLocal _ | TConst _ ->
-						if not i.i_write then VIInline else VIDoNotInline
-					| TFunction _ ->
-						if i.i_write then typing_error "Cannot modify a closure parameter inside inline method" p;
-						if i.i_read <= 1 then VIInline else VIInlineIfCalled
-					| _ ->
-						if not i.i_write && (i.i_read + i.i_called) <= 1 then VIInline else VIDoNotInline
-				in
-				match vik with
-				| VIInline -> accept vik
-				| VIDoNotInline -> reject()
-				| VIInlineIfCalled ->
-					(* "Accept" it so it is added to the substitutions. *)
-					ignore(accept vik);
-					if i.i_read > 1 then
-						(* If it is read more than once, we still have to reject because we need a local. *)
-						reject()
-					else
-						(* Otherwise we don't! *)
-						acc
-			end
 		) [] _inlined_vars in
-		vars,!subst
+		vars,!has_subst
 
 	method initialize =
 		(* use default values for null/unset arguments *)
@@ -493,21 +475,22 @@ class inline_state ctx ethis params cf f p = object(self)
 		if self#had_side_effect then List.iter (fun (l,e) ->
 			if self#might_be_affected e && not (ExtType.has_value_semantics e.etype) then l.i_force_temp <- true;
 		) _inlined_vars;
-		let vars,subst = self#get_substitutions p in
+		let vars,has_subst = self#get_substitutions p in
 		let rec inline_params in_call in_assignment e =
 			match e.eexpr with
 			| TLocal v ->
 				begin try
-					let vik,e' = PMap.find v.v_id subst in
-					begin match vik with
-						| VIInline ->
+					let i = Hashtbl.find locals v.v_id in
+					if i.i_subst.v_id <> v.v_id then e else
+					begin match i.i_replacement with
+						| VIInline e' ->
 							begin match e'.eexpr with
 								(* If we inline a function expression, we have to duplicate its locals. *)
 								| TFunction _ -> Texpr.duplicate_tvars e_identity e'
 								| TCast(e1,None) when in_assignment -> e1
 								| _ -> e'
 							end
-						| VIInlineIfCalled when in_call ->
+						| VIInlineIfCalled e' when in_call ->
 							(* We allow inlining function expressions into call-places. However, we have to substitute
 							   their locals to avoid duplicate declarations. *)
 							Texpr.duplicate_tvars e_identity e'
@@ -541,7 +524,7 @@ class inline_state ctx ethis params cf f p = object(self)
 		and inline_value e =
 			inline_params false false e
 		in
-		let e = (if PMap.is_empty subst then e else inline_value e) in
+		let e = if has_subst then inline_value e else e in
 		let init = match vars with [] -> None | l -> Some l in
 		if ctx.com.track_display_positions then begin
 			let md = ctx.curclass.cl_module.m_extra.m_display in
@@ -604,32 +587,51 @@ class inline_state ctx ethis params cf f p = object(self)
 				| _ -> unify_func())
 			| _ -> unify_func());
 		end;
-		let vars = Hashtbl.create 0 in
 		let map_var map_expr map_type v =
-			if not (Hashtbl.mem vars v.v_id) && Hashtbl.mem locals v.v_id then begin
-				Hashtbl.add vars v.v_id ();
-				v.v_type <- map_type v.v_type;
-				match v.v_extra with
-				| Some ({v_expr = Some e} as ve) ->
-					v.v_extra <- Some(var_extra ve.v_params (Some (map_expr e)));
-				| _ ->
-					()
+			begin match Hashtbl.find locals v.v_id with
+			| exception Not_found -> ()
+			| i ->
+				(* The original variable and its replacement share an entry,
+				   but each type must be mapped once, before visiting v_extra. *)
+				let bit = if i.i_subst.v_id = v.v_id then 1 else 2 in
+				if i.i_mapped land bit = 0 then begin
+					i.i_mapped <- i.i_mapped lor bit;
+					v.v_type <- map_type v.v_type;
+					match v.v_extra with
+					| Some ({v_expr = Some e} as ve) ->
+						v.v_extra <- Some(var_extra ve.v_params (Some (map_expr e)));
+					| _ ->
+						()
+				end
 			end;
 			v
+		in
+		let check_unused = ref false in
+		let finish e = match e.eexpr with
+			| TVar (_,Some {eexpr = TConst _}) ->
+				check_unused := true;
+				e
+			| TCall _ ->
+				let e' = CallUnification.maybe_reapply_overload_call ctx e in
+				(* A new overload body has not gone through this visitor. *)
+				if e' != e then check_unused := true;
+				e'
+			| _ -> e
 		in
 		(* Arguments are already typed. Use one visitor for their entire subtree
 		   and one for the body, sharing variable visits and overload resolution. *)
 		let rec map_arg e =
-			CallUnification.maybe_reapply_overload_call ctx (Type.map_expr_type map_arg Fun.id map_arg_var e)
+			finish (Type.map_expr_type map_arg Fun.id map_arg_var e)
 		and map_arg_var v =
 			map_var map_arg Fun.id v
 		and map_body e =
 			if List.memq e params then map_arg e else
-			CallUnification.maybe_reapply_overload_call ctx (Type.map_expr_type map_body map_type map_body_var e)
+			finish (Type.map_expr_type map_body map_type map_body_var e)
 		and map_body_var v =
 			map_var map_body map_type v
 		in
-		let e = map_body e in
+		(* Without type parameters the entire body uses the identity type map. *)
+		let e = if has_params then map_body e else map_arg e in
 		let rec drop_unused_vars e =
 			match e.eexpr with
 			| TVar (v, Some { eexpr = TConst _ }) ->
@@ -642,7 +644,7 @@ class inline_state ctx ethis params cf f p = object(self)
 				)
 			| _ -> Type.map_expr drop_unused_vars e
 		in
-		drop_unused_vars e
+		if !check_unused then drop_unused_vars e else e
 end
 
 let rec type_inline ctx cf f ethis params tret config p ?(self_calling_closure=false) force =
@@ -859,7 +861,7 @@ let rec type_inline ctx cf f ethis params tret config p ?(self_calling_closure=f
 		| [], (_, Some e) :: rest_args -> ("",true,mk_mono()) :: arg_types params rest_args
 		| _ -> []
 	in
-	let tl = arg_types params f.tf_args in
+	let tl = if has_params then arg_types params f.tf_args else [] in
 	let e = state#finalize e tl tret has_params map_type p in
 	if Meta.has (Meta.Custom ":inlineDebug") ctx.meta then begin
 		let se t = s_expr_pretty true t true (s_type (print_context())) in
