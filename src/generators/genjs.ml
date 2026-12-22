@@ -24,7 +24,8 @@ open Common
 
 type sourcemap = {
 	sources : (string) DynArray.t;
-	sources_hash : (string, int) Hashtbl.t;
+	sources_hash : (string, int * Lexer.lexer_file) Hashtbl.t;
+	mutable last_source : (string * (int * Lexer.lexer_file)) option;
 	mappings : Rbuffer.t;
 
 	mutable source_last_pos : sourcemap_pos;
@@ -200,17 +201,21 @@ let noop () = ()
 let add_mapping smap pos =
 	if pos.pmin < 0 then noop else
 
-	let file = try
-		Hashtbl.find smap.sources_hash pos.pfile
-	with Not_found ->
-		let length = DynArray.length smap.sources in
-		Hashtbl.replace smap.sources_hash pos.pfile length;
-		DynArray.add smap.sources pos.pfile;
-		length
+	let file,lines = match smap.last_source with
+		| Some (name,source) when name == pos.pfile -> source
+		| _ ->
+			let source = try Hashtbl.find smap.sources_hash pos.pfile with Not_found ->
+				let source = DynArray.length smap.sources,Lexer.find_file pos.pfile in
+				Hashtbl.add smap.sources_hash pos.pfile source;
+				DynArray.add smap.sources pos.pfile;
+				source
+			in
+			smap.last_source <- Some (pos.pfile,source);
+			source
 	in
 
 	let pos =
-		let line, col = Lexer.find_pos pos in
+		let line, col = Lexer.find_line pos.pmin lines in
 		let line = line - 1 in
 		{ file = file; line = line; col = col }
 	in
@@ -1789,6 +1794,7 @@ let alloc_ctx com es_version =
 				output_current_col = 0;
 				sources = DynArray.create();
 				sources_hash = Hashtbl.create 0;
+				last_source = None;
 				mappings = Rbuffer.create 16;
 				current_expr = None;
 			}
