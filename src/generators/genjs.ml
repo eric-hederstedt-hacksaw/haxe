@@ -316,6 +316,15 @@ let print ctx =
 		Rbuffer.add_string ctx.buf s
 	end)
 
+(* Compare a partial input buffer against an already read source without
+   allocating a new string for every cache hit. *)
+let rec same_chunk chunk bytes offset i len =
+	if i + 8 <= len then
+		Bytes.get_int64_ne chunk i = Bytes.get_int64_ne bytes (offset + i) &&
+		same_chunk chunk bytes offset (i + 8) len
+	else
+		i = len || (Bytes.get chunk i = Bytes.get bytes (offset + i) && same_chunk chunk bytes offset (i + 1) len)
+
 let write_mappings ctx smap =
 	let basefile = Filename.basename ctx.com.file in
 	print ctx "\n//# sourceMappingURL=%s.map" (url_encode_s basefile);
@@ -351,18 +360,31 @@ let write_mappings ctx smap =
 				read ch
 			end
 		in
+		let rec compare_source ch raw offset =
+			let n = input ch chunk 0 (Bytes.length chunk) in
+			if n = 0 then begin
+				if offset = String.length raw then raw else String.sub raw 0 offset
+			end else if n <= String.length raw - offset && same_chunk chunk (Bytes.unsafe_of_string raw) offset 0 n then
+				compare_source ch raw (offset + n)
+			else begin
+				Buffer.add_substring content raw 0 offset;
+				Buffer.add_subbytes content chunk 0 n;
+				read ch;
+				Buffer.contents content
+			end
+		in
 		let read_source file =
 			Buffer.clear content;
 			let ch = open_in_bin file in
-			Std.finally (fun () -> close_in ch) read ch;
+			let close () = close_in ch in
 			match cache with
-			| None -> None
+			| None ->
+				Std.finally close read ch;
+				None
 			| Some (previous,current) ->
-				let raw = Buffer.contents content in
-				let entry = match Hashtbl.find_opt previous file with
-					| Some ((old,_) as entry) when old = raw -> entry
-					| _ -> raw,StringHelper.s_escape raw
-				in
+				let ((old,_) as entry) = try Hashtbl.find previous file with Not_found -> "","" in
+				let raw = Std.finally close (fun ch -> compare_source ch old 0) ch in
+				let entry = if old == raw then entry else raw,StringHelper.s_escape raw in
 				Hashtbl.add current file entry;
 				Some (snd entry)
 		in
