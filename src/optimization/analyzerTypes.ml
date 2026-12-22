@@ -445,12 +445,9 @@ module Graph = struct
 
 	type dom_bb_info = {
 		bb : BasicBlock.t;
-		parent : dom_bb_info;
-		mutable idom : dom_bb_info;
-		mutable semi : int;
+		parent : BasicBlock.t;
+		mutable idom : BasicBlock.t;
 		mutable label : dom_bb_info;
-		mutable ancestor : dom_bb_info;
-		mutable bucket : dom_bb_info list;
 	}
 
 	(* Infers the immediate dominators for all reachable blocks. This function can be run multiple times
@@ -458,21 +455,10 @@ module Graph = struct
 	let infer_immediate_dominators g =
 		let nodes = Table.create () in
 		let get_info bb = Table.get nodes bb.bb_dfs in
-		let rec loop bb_parent bb =
+		let rec loop parent bb =
 			bb.bb_dominated <- [];
 			bb.bb_dfs <- Table.length nodes;
-			let rec bbi = {
-				bb = bb;
-				parent = bbi;
-				idom = bbi;
-				semi = bb.bb_dfs;
-				label = bbi;
-				ancestor = bbi;
-				bucket = [];
-			} in
-			(* Keep the original label separate: it retains its DFS number even
-			   when the working record's semi changes. *)
-			let bbi = if bb == bb_parent then bbi else {bbi with parent = get_info bb_parent} in
+			let rec bbi = {bb; parent; idom = bb; label = bbi} in
 			Table.add nodes bbi;
 			List.iter (fun edge ->
 				let bb_to = edge.cfg_to in
@@ -481,47 +467,37 @@ module Graph = struct
 			) bb.bb_outgoing
 		in
 		loop g.g_root g.g_root;
-		(* Visit ancestors first, excluding the root. *)
-		let rec path acc v =
-			let a = v.ancestor in
-			if a == a.ancestor then acc else path (v :: acc) a
+		(* Labels compare original DFS numbers, not computed dominators. These
+		   decrease strictly along parent links, so the minimum is always at
+		   the top of the linked path. As before, don't link through the root. *)
+		let rec eval v =
+			let p = v.label in
+			if p == v then v.bb else begin
+				v.label <- p.label;
+				eval v.label
+			end
 		in
-		let eval v =
-			List.iter (fun v ->
-				let a = v.ancestor in
-				if a.label.semi < v.label.semi then v.label <- a.label
-			) (path [] v);
-			v.label
+		let earlier bb edge =
+			let pred = eval (get_info edge.cfg_from) in
+			if pred.bb_dfs < bb.bb_dfs then pred else bb
 		in
 		for i = Table.length nodes - 1 downto 1 do
 			let w = Table.get nodes i in
-			let semi = List.fold_left (fun acc edge ->
-				min acc (eval (get_info edge.cfg_from)).semi) w.semi w.bb.bb_incoming
-			in
-			w.semi <- semi;
-			let bbi = Table.get nodes semi in
-			bbi.bucket <- w :: bbi.bucket;
-			let parent = w.parent in
-			w.ancestor <- parent;
-			List.iter (fun v ->
-				let u = eval v in
-				v.idom <- if u.semi < v.semi then u else parent
-			) parent.bucket;
-			parent.bucket <- []
-		done;
-		for i = 1 to Table.length nodes - 1 do
-			let w = Table.get nodes i in
-			if w.idom != (Table.get nodes w.semi) then w.idom <- w.idom.idom
+			(* Earlier predecessors are DFS ancestors; later ones have been
+			   linked up to the open DFS path. The earliest label (at least
+			   the tree parent is a predecessor) is thus an ancestor of w.
+			   Until that ancestor is linked, re-evaluating w cannot give a
+			   smaller label, so no pending bucket or correction is needed. *)
+			w.idom <- List.fold_left earlier w.bb w.bb.bb_incoming;
+			if w.parent != g.g_root then w.label <- get_info w.parent
 		done;
 		Table.iter (fun bbi ->
 			bbi.bb.bb_dfs <- -1;
-			if bbi.idom != bbi then begin
-				let bb = bbi.bb in
-				let bb' = bbi.idom.bb in
-				if bb != bb' then begin
-					bb.bb_dominator <- bb';
-					bb'.bb_dominated <- bb :: bb'.bb_dominated
-				end
+			let bb = bbi.bb in
+			let bb' = bbi.idom in
+			if bb != bb' then begin
+				bb.bb_dominator <- bb';
+				bb'.bb_dominated <- bb :: bb'.bb_dominated
 			end
 		) nodes
 
