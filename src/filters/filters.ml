@@ -328,19 +328,35 @@ let check_unification ctx e t =
 	end;
 	e
 
-let rec fix_return_dynamic_from_void_function uninitialized type_value return_is_void =
+type expression_checks = {
+	mutable uninitialized : bool;
+	mutable type_value : bool;
+	mutable field : tclass_field;
+	mutable possible_tre : bool;
+}
+
+let rec fix_return_dynamic_from_void_function checks return_is_void =
 	let rec loop e = match e.eexpr with
+		| TConst _ | TLocal _ | TIdent _ | TBreak | TContinue -> e
 		| TVar(_,None) ->
-			uninitialized := true;
+			checks.uninitialized <- true;
 			e
 		| TField({eexpr = TTypeExpr _},_) ->
 			e
 		| TTypeExpr (TClassDecl _) ->
-			type_value := true;
+			checks.type_value <- true;
 			e
+		(* TRE handles static calls to this field and recursive local functions.
+		   Leave the exact tail-position and eligibility checks to Tre.run. *)
+		| TCall({eexpr = TLocal _},_) ->
+			checks.possible_tre <- true;
+			Type.map_expr loop e
+		| TCall({eexpr = TField(_,FStatic(_,cf))},_) when cf == checks.field ->
+			checks.possible_tre <- true;
+			Type.map_expr loop e
 		| TFunction fn ->
 			let is_void = ExtType.is_void (follow fn.tf_type) in
-			let body = fix_return_dynamic_from_void_function uninitialized type_value is_void fn.tf_expr in
+			let body = fix_return_dynamic_from_void_function checks is_void fn.tf_expr in
 			if body == fn.tf_expr then e else { e with eexpr = TFunction { fn with tf_expr = body } }
 		| TReturn (Some return_expr) when return_is_void && t_dynamic == follow return_expr.etype ->
 			let return_pos = { e.epos with pmax = return_expr.epos.pmin - 1 } in
@@ -1000,19 +1016,22 @@ let run tctx main before_destruction =
 		"handle_abstract_casts",AbstractCast.handle_abstract_casts tctx;
 	] in
 	List.iter (run_expression_filters (timer_label detail_times ["expr 0"]) tctx filters) new_types;
-	(* Collect the prerequisites for the next two checks while fixing
+	(* Collect the prerequisites for the next three checks while fixing
 	   returns. Keep the checks in order so diagnostics are unchanged. *)
-	let uninitialized = ref false and type_value = ref false in
-	let fix_returns = fix_return_dynamic_from_void_function uninitialized type_value true in
+	let checks = {uninitialized = false; type_value = false; field = tctx.curfield; possible_tre = false} in
+	let fix_returns = fix_return_dynamic_from_void_function checks true in
+	let tre = if defined com Define.AnalyzerOptimize then Tre.run tctx else (fun e -> e) in
 	let filters = [
 		"local_statics",LocalStatic.run tctx;
 		"fix_return_dynamic_from_void_function",(fun e ->
-			uninitialized := false;
-			type_value := false;
+			checks.uninitialized <- false;
+			checks.type_value <- false;
+			checks.field <- tctx.curfield;
+			checks.possible_tre <- false;
 			fix_returns e);
-		"check_local_vars_init",(fun e -> if !uninitialized then check_local_vars_init tctx e else e);
-		"check_abstract_as_value",(fun e -> if !type_value then check_abstract_as_value e else e);
-		"Tre",if defined com Define.AnalyzerOptimize then Tre.run tctx else (fun e -> e);
+		"check_local_vars_init",(fun e -> if checks.uninitialized then check_local_vars_init tctx e else e);
+		"check_abstract_as_value",(fun e -> if checks.type_value then check_abstract_as_value e else e);
+		"Tre",(fun e -> if checks.possible_tre || checks.field != tctx.curfield then tre e else e);
 		"reduce_expression",Optimizer.reduce_expression tctx;
 		"inline_constructors",InlineConstructors.inline_constructors tctx;
 		"Exceptions_filter",Exceptions.filter tctx;
