@@ -1991,6 +1991,48 @@ module StdReflect = struct
 	)
 end
 
+module StdNativeJson = struct
+	exception Fallback
+
+	(* JsonParser distinguishes 1e1 (Int) from 1.0e1 (Float) and rejects
+	   exponents on zero. Leave these cases to the Haxe parser. *)
+	let parse_float s =
+		if not (String.contains s '.') ||
+			(s.[if s.[0] = '-' then 1 else 0] = '0' && (String.contains s 'e' || String.contains s 'E'))
+		then raise Fallback;
+		Json.JFloat (float_of_string s)
+
+	let rec convert = function
+		| Json.JNull -> vnull
+		| JBool b -> vbool b
+		| JInt i -> if Int32.to_int (Int32.of_int i) = i then vint i else vfloat (float_of_int i)
+		| JFloat f -> vfloat f
+		| JString s -> encode_string s
+		| JArray l -> encode_array (List.map convert l)
+		| JObject fields ->
+			let obj = encode_obj [] in
+			List.iter (fun (name,v) ->
+				let v = convert v in
+				set_field_runtime obj (hash name) v
+			) fields;
+			obj
+
+	(* On malformed input or escapes (notably unpaired UTF-16 surrogates),
+	   defer to JsonParser for its exact decoding and diagnostics. *)
+	let tryParse = vfun1 (function
+		| VString s when not (String.contains s.sstring '\\') ->
+			begin try
+				let lb = Sedlexing.Utf8.from_string s.sstring in
+				let json = Json.Reader.read_json_with parse_float lb in
+				Json.Reader.skip_space lb;
+				if Sedlexing.next lb = None then convert json else vnull
+			with Fallback | Json.Reader.Json_error _ | Sedlexing.MalFormed | Stack_overflow ->
+				vnull
+			end
+		| _ -> vnull
+	)
+end
+
 module StdResource = struct
 	open Common
 
@@ -3361,6 +3403,9 @@ let init_standard_library builtins =
 	init_constructors builtins;
 	init_empty_constructors builtins;
 	init_maps builtins;
+	init_fields builtins (["haxe";"_Json"],"NativeJson") [
+		"tryParse",StdNativeJson.tryParse
+	] [];
 	init_fields builtins ([],"Array") [] [
 		"concat",StdArray.concat;
 		"copy",StdArray.copy;

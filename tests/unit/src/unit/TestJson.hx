@@ -1,6 +1,24 @@
 package unit;
 
+import Type.ValueType;
+
 class TestJson extends Test {
+
+	#if eval
+	function testEvalJson() {
+		var values:Array<Dynamic> = haxe.Json.parse('[-2147483648,2147483648,1.0,1.3e2,{"x":1,"x":2}] \n');
+		eq(TInt, Type.typeof(values[0]));
+		eq(TFloat, Type.typeof(values[1]));
+		eq(2147483648.0, values[1]);
+		eq(TFloat, Type.typeof(values[2]));
+		eq(130.0, values[3]);
+		eq(2, values[4].x);
+		eq(TInt, Type.typeof(haxe.Json.parse("1e2")));
+		exc(() -> haxe.Json.parse("0e1"));
+		exc(() -> haxe.Json.parse("[1e2"));
+		exc(() -> haxe.Json.parse("[] true"));
+	}
+	#end
 
 	function testNativeJson() {
 		var str = haxe.Json.stringify( { x : -4500, y : 1.456, a : ["hello", "wor'\"\n\t\rd"] } );
