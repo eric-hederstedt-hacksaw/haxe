@@ -1,7 +1,14 @@
 open Ast
 open Type
 
+(* Only extractor declarations can populate var_inits. Avoid rebuilding
+   the entire expression with foldmap when there are none. *)
+let rec has_extractor e = match e.eexpr with
+	| TVar({v_kind = VExtractorVariable},Some _) -> true
+	| _ -> check_expr has_extractor e
+
 let apply com e =
+	if not (has_extractor e) then e else
 	let rec loop var_inits e = match e.eexpr with
 		| TVar(v,Some e1) when v.v_kind = VExtractorVariable ->
 			let var_inits = PMap.add v.v_id e1 var_inits in

@@ -101,7 +101,12 @@ module LocalStatic = struct
 	let find_local_static lut v =
 		Hashtbl.find lut v.v_id
 
+	let rec has_local_static e = match e.eexpr with
+		| TVar(v,_) | TLocal v when has_var_flag v VStatic -> true
+		| _ -> check_expr has_local_static e
+
 	let run ctx e =
+		if not (has_local_static e) then e else
 		let local_static_lut = Hashtbl.create 0 in
 		let c = ctx.curclass in
 		let rec run e = match e.eexpr with
