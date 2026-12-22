@@ -90,6 +90,29 @@ let check_expr predicate e =
 		| TTry (e,catches) ->
 			predicate e || List.exists (fun (_,e) -> predicate e) catches
 
+(* Most filter passes leave most expressions unchanged. Share their nodes and
+   child lists, falling back to List.map to bound recursion on long lists. *)
+let map_expr_list f l =
+	let rec loop f depth l = match l with
+		| [] -> l
+		| _ when depth = 0 -> List.map f l
+		| e :: el ->
+			let e' = f e in
+			let el' = loop f (depth - 1) el in
+			if e' == e && el' == el then l else e' :: el'
+	in
+	loop f 128 l
+
+let map_expr_opt f eo = match eo with
+	| None -> eo
+	| Some e ->
+		let e' = f e in
+		if e' == e then eo else Some e'
+
+let map_expr_pair f ((v,e) as pair) =
+	let e' = f e in
+	if e' == e then pair else (v,e')
+
 let map_expr f e =
 	match e.eexpr with
 	| TConst _
@@ -100,61 +123,87 @@ let map_expr f e =
 	| TIdent _ ->
 		e
 	| TArray (e1,e2) ->
-		let e1 = f e1 in
-		{ e with eexpr = TArray (e1,f e2) }
+		let e1' = f e1 in
+		let e2' = f e2 in
+		if e1' == e1 && e2' == e2 then e else { e with eexpr = TArray (e1',e2') }
 	| TBinop (op,e1,e2) ->
-		let e1 = f e1 in
-		{ e with eexpr = TBinop (op,e1,f e2) }
+		let e1' = f e1 in
+		let e2' = f e2 in
+		if e1' == e1 && e2' == e2 then e else { e with eexpr = TBinop (op,e1',e2') }
 	| TFor (v,e1,e2) ->
-		let e1 = f e1 in
-		{ e with eexpr = TFor (v,e1,f e2) }
+		let e1' = f e1 in
+		let e2' = f e2 in
+		if e1' == e1 && e2' == e2 then e else { e with eexpr = TFor (v,e1',e2') }
 	| TWhile (e1,e2,flag) ->
-		let e1 = f e1 in
-		{ e with eexpr = TWhile (e1,f e2,flag) }
+		let e1' = f e1 in
+		let e2' = f e2 in
+		if e1' == e1 && e2' == e2 then e else { e with eexpr = TWhile (e1',e2',flag) }
 	| TThrow e1 ->
-		{ e with eexpr = TThrow (f e1) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TThrow e1' }
 	| TEnumParameter (e1,ef,i) ->
-		{ e with eexpr = TEnumParameter(f e1,ef,i) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TEnumParameter(e1',ef,i) }
 	| TEnumIndex e1 ->
-		{ e with eexpr = TEnumIndex (f e1) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TEnumIndex e1' }
 	| TField (e1,v) ->
-		{ e with eexpr = TField (f e1,v) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TField (e1',v) }
 	| TParenthesis e1 ->
-		{ e with eexpr = TParenthesis (f e1) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TParenthesis e1' }
 	| TUnop (op,pre,e1) ->
-		{ e with eexpr = TUnop (op,pre,f e1) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TUnop (op,pre,e1') }
 	| TArrayDecl el ->
-		{ e with eexpr = TArrayDecl (List.map f el) }
+		let el' = map_expr_list f el in
+		if el' == el then e else { e with eexpr = TArrayDecl el' }
 	| TNew (t,pl,el) ->
-		{ e with eexpr = TNew (t,pl,List.map f el) }
+		let el' = map_expr_list f el in
+		if el' == el then e else { e with eexpr = TNew (t,pl,el') }
 	| TBlock el ->
-		{ e with eexpr = TBlock (List.map f el) }
+		let el' = map_expr_list f el in
+		if el' == el then e else { e with eexpr = TBlock el' }
 	| TObjectDecl el ->
-		{ e with eexpr = TObjectDecl (List.map (fun (v,e) -> v, f e) el) }
+		let el' = map_expr_list (map_expr_pair f) el in
+		if el' == el then e else { e with eexpr = TObjectDecl el' }
 	| TCall (e1,el) ->
-		let e1 = f e1 in
-		{ e with eexpr = TCall (e1, List.map f el) }
+		let e1' = f e1 in
+		let el' = map_expr_list f el in
+		if e1' == e1 && el' == el then e else { e with eexpr = TCall (e1',el') }
 	| TVar (v,eo) ->
-		{ e with eexpr = TVar (v, match eo with None -> None | Some e -> Some (f e)) }
+		let eo' = map_expr_opt f eo in
+		if eo' == eo then e else { e with eexpr = TVar (v,eo') }
 	| TFunction fu ->
-		{ e with eexpr = TFunction { fu with tf_expr = f fu.tf_expr } }
+		let body = f fu.tf_expr in
+		if body == fu.tf_expr then e else { e with eexpr = TFunction { fu with tf_expr = body } }
 	| TIf (ec,e1,e2) ->
-		let ec = f ec in
-		let e1 = f e1 in
-		{ e with eexpr = TIf (ec,e1,match e2 with None -> None | Some e -> Some (f e)) }
+		let ec' = f ec in
+		let e1' = f e1 in
+		let e2' = map_expr_opt f e2 in
+		if ec' == ec && e1' == e1 && e2' == e2 then e else { e with eexpr = TIf (ec',e1',e2') }
 	| TSwitch (e1,cases,def) ->
-		let e1 = f e1 in
-		let cases = List.map (fun (el,e2) -> List.map f el, f e2) cases in
-		{ e with eexpr = TSwitch (e1, cases, match def with None -> None | Some e -> Some (f e)) }
+		let e1' = f e1 in
+		let cases' = map_expr_list (fun ((el,e2) as case) ->
+			let el',e2' = map_expr_list f el, f e2 in
+			if el' == el && e2' == e2 then case else (el',e2')
+		) cases in
+		let def' = map_expr_opt f def in
+		if e1' == e1 && cases' == cases && def' == def then e else { e with eexpr = TSwitch (e1',cases',def') }
 	| TTry (e1,catches) ->
-		let e1 = f e1 in
-		{ e with eexpr = TTry (e1, List.map (fun (v,e) -> v, f e) catches) }
+		let e1' = f e1 in
+		let catches' = map_expr_list (map_expr_pair f) catches in
+		if e1' == e1 && catches' == catches then e else { e with eexpr = TTry (e1',catches') }
 	| TReturn eo ->
-		{ e with eexpr = TReturn (match eo with None -> None | Some e -> Some (f e)) }
+		let eo' = map_expr_opt f eo in
+		if eo' == eo then e else { e with eexpr = TReturn eo' }
 	| TCast (e1,t) ->
-		{ e with eexpr = TCast (f e1,t) }
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TCast (e1',t) }
 	| TMeta (m,e1) ->
-		 {e with eexpr = TMeta(m,f e1)}
+		let e1' = f e1 in
+		if e1' == e1 then e else { e with eexpr = TMeta (m,e1') }
 
 let map_expr_type f ft fv e =
 	match e.eexpr with

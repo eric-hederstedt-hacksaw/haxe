@@ -1,13 +1,25 @@
 open Globals
 include MetaList
 
-let has m ml = List.exists (fun (m2,_,_) -> m = m2) ml
-let has_one_of ml1 ml2 = List.exists (fun (m2,_,_) -> List.mem m2 ml1) ml2
-let get m ml = List.find (fun (m2,_,_) -> m = m2) ml
+(* Only constructors carrying data can be equal without being identical. *)
+let[@inline] meta_eq (a : strict_meta) (b : strict_meta) =
+	a == b || (Obj.is_block (Obj.repr a) && Obj.is_block (Obj.repr b) && a = b)
+
+let rec has m = function
+	| [] -> false
+	| (m2,_,_) :: l -> meta_eq m m2 || has m l
+
+let rec has_one_of metas ml = match metas,ml with
+	| _,[] | [],_ -> false
+	| m :: rest,_ -> has m ml || has_one_of rest ml
+
+let rec get m = function
+	| [] -> raise Not_found
+	| ((m2,_,_) as entry) :: l -> if meta_eq m m2 then entry else get m l
 
 let rec remove m = function
 	| [] -> []
-	| (m2,_,_) :: l when m = m2 -> l
+	| (m2,_,_) :: l when meta_eq m m2 -> l
 	| x :: l -> x :: remove m l
 
 type user_meta = {
