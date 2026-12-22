@@ -424,41 +424,6 @@ module InterferenceReport = struct
 		]
 	end
 
-class fusion_state = object(self)
-	val mutable _changed = false
-	val var_reads = Hashtbl.create 0
-	val var_writes = Hashtbl.create 0
-
-	method private change map v delta =
-		Hashtbl.replace map v.v_id ((try Hashtbl.find map v.v_id with Not_found -> 0) + delta);
-
-	method inc_reads (v : tvar) : unit = self#change var_reads v 1
-	method dec_reads (v : tvar) : unit = self#change var_reads v (-1)
-	method inc_writes (v : tvar) : unit = self#change var_writes v 1
-	method dec_writes (v : tvar) : unit = self#change var_writes v (-1)
-
-	method get_reads (v : tvar) = try Hashtbl.find var_reads v.v_id with Not_found -> 0
-	method get_writes (v : tvar) = try Hashtbl.find var_writes v.v_id with Not_found -> 0
-
-	method change_writes (v : tvar) delta = self#change var_writes v delta
-
-	method changed = _changed <- true
-	method reset = _changed <- false
-	method did_change = _changed
-
-	method infer_from_texpr (e : texpr) =
-		let rec loop e = match e.eexpr with
-			| TLocal v ->
-				self#inc_reads v;
-			| TBinop(OpAssign,{eexpr = TLocal v},e2) ->
-				self#inc_writes v;
-				loop e2
-			| _ ->
-				Type.iter loop e
-		in
-		loop e
-end
-
 (*
 	Fusion tries to join expressions together in order to make the output "look nicer". To that end,
 	several transformations occur:
@@ -477,6 +442,37 @@ end
 module Fusion = struct
 	open AnalyzerConfig
 	open InterferenceReport
+
+	module VarTable = Hashtbl.Make(struct
+		type t = int
+		let equal (a : int) b = a = b
+		let hash i = i
+	end)
+
+	type usage = {
+		mutable reads : int;
+		mutable writes : int;
+	}
+
+	let usage vars v =
+		try VarTable.find vars v.v_id with Not_found ->
+			let counts = {reads = 0; writes = 0} in
+			VarTable.add vars v.v_id counts;
+			counts
+
+	let infer_from_texpr vars e =
+		let rec loop e = match e.eexpr with
+			| TLocal v ->
+				let u = usage vars v in
+				u.reads <- u.reads + 1
+			| TBinop(OpAssign,{eexpr = TLocal v},e2) ->
+				let u = usage vars v in
+				u.writes <- u.writes + 1;
+				loop e2
+			| _ ->
+				Type.iter loop e
+		in
+		loop e
 
 	let is_assign_op = function
 		| OpAdd
@@ -521,8 +517,21 @@ module Fusion = struct
 	let apply actx e =
 		let config = actx.AnalyzerTypes.config in
 		let com = actx.com in
-		let state = new fusion_state in
-		actx.with_timer ["<-";"fusion";"infer_from_texpr"] (fun () -> state#infer_from_texpr e);
+		let changed = ref false in
+		let vars = VarTable.create 0 in
+		let dec_reads v =
+			let u = usage vars v in
+			u.reads <- u.reads - 1
+		in
+		let change_writes v delta =
+			let u = usage vars v in
+			u.writes <- u.writes + delta
+		in
+		let unused v =
+			let u = usage vars v in
+			u.reads = 0 && u.writes = 0
+		in
+		actx.with_timer ["<-";"fusion";"infer_from_texpr"] (fun () -> infer_from_texpr vars e);
 		(* Handles block-level expressions, e.g. by removing side-effect-free ones and recursing into compound constructs like
 		   array or object declarations. The resulting element list is reversed.
 		   INFO: `el` is a reversed list of expressions in a block.
@@ -535,7 +544,7 @@ module Fusion = struct
 			| {eexpr = TLocal _} as e1 :: el when not config.local_dce ->
 				block_element (e1 :: acc) el
 			| {eexpr = TLocal v} :: el ->
-				state#dec_reads v;
+				dec_reads v;
 				block_element acc el
 			| {eexpr = TField (_,fa)} as e1 :: el when PurityState.is_explicitly_impure fa ->
 				block_element (e1 :: acc) el
@@ -590,9 +599,9 @@ module Fusion = struct
 			actx.with_timer ["<-";"fusion";"block_element"] (fun () -> block_element ~loop_bottom acc el)
 		in
 		let can_be_fused v e =
-			let num_uses = state#get_reads v in
-			let num_writes = state#get_writes v in
-			let can_be_used_as_value = can_be_used_as_value com e in
+			let {reads = num_uses; writes = num_writes} = usage vars v in
+			let single_use = num_uses <= 1 && num_writes = 0 in
+			let can_be_used_as_value = (single_use || config.fusion_debug) && can_be_used_as_value com e in
 			let is_compiler_generated = match v.v_kind with VUser _ | VInlined -> false | _ -> true in
 			let has_type_params = match v.v_extra with Some ve when ve.v_params <> [] -> true | _ -> false in
 			let rec is_impure_extern e = match e.eexpr with
@@ -606,9 +615,8 @@ module Fusion = struct
 			let is_impure_extern = (is_impure_extern e) in
 			let has_variable_semantics = ExtType.has_variable_semantics v.v_type in
 			let is_variable_expression = (match e.eexpr with TLocal { v_kind = VUser _ } -> false | _ -> true) in
-			let b = num_uses <= 1 &&
-			        num_writes = 0 &&
-			        can_be_used_as_value &&
+			let b = single_use &&
+					can_be_used_as_value &&
 					not (
 						has_variable_semantics &&
 						is_variable_expression
@@ -632,45 +640,41 @@ module Fusion = struct
 				(InterferenceReport.to_string ir) (Type.s_expr_pretty true "" false (s_type (print_context())) (mk (TBlock el) t_dynamic null_pos)));
 			(* This function walks the AST in order of evaluation and tries to find an occurrence of v1. If successful, that occurrence is
 			replaced with e1. If there's an interference "on the way" the replacement is canceled. *)
-			let rec replace e =
-				let explore e =
-					let old = !blocked in
-					blocked := true;
+			let rec explore e =
+				let old = !blocked in
+				blocked := true;
+				let e = replace e in
+				blocked := old;
+				e
+			and handle_el' el =
+				(* On targets with unspecified argument order, keep checking for
+				   interference in later arguments even after a replacement. *)
+				let really_found = ref !found in
+				let el = List.map (fun e ->
+					found := false;
 					let e = replace e in
-					blocked := old;
+					if !found then really_found := true;
 					e
-				in
-				let handle_el' el =
-					(* This mess deals with the fact that the order of evaluation is undefined for call
-						arguments on these targets. Even if we find a replacement, we pretend that we
-						didn't in order to find possible interferences in later call arguments. *)
-					let temp_found = false in
-					let really_found = ref !found in
-					let el = List.map (fun e ->
-						found := temp_found;
-						let e = replace e in
-						if !found then really_found := true;
-						e
-					) el in
-					found := !really_found;
-					el
-				in
-				let handle_el = if not (target_handles_side_effect_order com) then handle_el' else List.map replace in
-				let handle_call e2 el = match com.platform with
-					| Neko ->
-						(* Neko has this reversed at the moment (issue #4787) *)
-						let el = List.map replace el in
-						let e2 = replace e2 in
-						e2,el
-					| Cpp ->
-						let e2 = replace e2 in
-						let el = handle_el el in
-						e2,el
-					| _ ->
-						let e2 = replace e2 in
-						let el = List.map replace el in
-						e2,el
-				in
+				) el in
+				found := !really_found;
+				el
+			and handle_el el =
+				if target_handles_side_effect_order com then List.map replace el else handle_el' el
+			and handle_call e2 el = match com.platform with
+				| Neko ->
+					(* Neko has this reversed at the moment (issue #4787) *)
+					let el = List.map replace el in
+					let e2 = replace e2 in
+					e2,el
+				| Cpp ->
+					let e2 = replace e2 in
+					let el = handle_el el in
+					e2,el
+				| _ ->
+					let e2 = replace e2 in
+					let el = List.map replace el in
+					e2,el
+			and replace e =
 				if !found then e else match e.eexpr with
 					| TWhile _ | TTry _ ->
 						raise Exit
@@ -801,15 +805,14 @@ module Fusion = struct
 				let rec loop acc el = match el with
 					| e :: el ->
 						let e = replace e in
-						if !found then (List.rev (e :: acc)) @ el
+						if !found then List.rev_append acc (e :: el)
 						else loop (e :: acc) el
 					| [] ->
-						List.rev acc
+						raise Exit
 				in
 				let el = loop [] el in
-				if not !found then raise Exit;
-				state#changed;
-				state#dec_reads v1;
+				changed := true;
+				dec_reads v1;
 				if config.fusion_debug then print_endline (Printf.sprintf "YES: %s" (s_expr_pretty (mk (TBlock el) t_dynamic null_pos)));
 				Some el
 			with Exit ->
@@ -819,9 +822,9 @@ module Fusion = struct
 		in
 		let rec fuse acc el = match el with
 			| ({eexpr = TVar(v1,None)} as e1) :: {eexpr = TBinop(OpAssign,{eexpr = TLocal v2},e2)} :: el when v1 == v2 ->
-				state#changed;
+				changed := true;
 				let e1 = {e1 with eexpr = TVar(v1,Some e2)} in
-				state#dec_writes v1;
+				change_writes v1 (-1);
 				fuse (e1 :: acc) el
 			| ({eexpr = TIf(eif,ethen,Some eelse)} as e1) :: el when
 				can_be_used_as_value com e1 &&
@@ -850,41 +853,38 @@ module Fusion = struct
 						| None -> die "" __LOC__
 						| Some(e1,f) ->
 							begin match e1.eexpr with
-								| TLocal v -> state#change_writes v (- !i + 1)
+								| TLocal v -> change_writes v (- !i + 1)
 								| _ -> ()
 							end;
 							f e
 					in
-					state#changed;
+					changed := true;
 					fuse (e :: acc) el
 				with Exit ->
 					fuse (e1 :: acc) el
 				end
-			| {eexpr = TVar(v1,Some e1)} :: el when config.optimize && config.local_dce && state#get_reads v1 = 0 && state#get_writes v1 = 0 ->
+			| {eexpr = TVar(v1,Some e1)} :: el when config.optimize && config.local_dce && unused v1 ->
 				fuse acc (e1 :: el)
 			| ({eexpr = TVar(v1,None)} as ev) :: el when not (has_var_flag v1 VCaptured) ->
-				let found = ref false in
-				let rec replace deep e = match e.eexpr with
-					| TBinop(OpAssign,{eexpr = TLocal v2},e2) when v1 == v2 ->
-						if deep then raise Exit;
-						found := true;
-						{ev with eexpr = TVar(v1,Some e2)}
-					| TLocal v2 when v1 == v2 -> raise Exit
-					| _ -> Type.map_expr (replace true) e
+				(* Only a top-level assignment can absorb the declaration.
+				   Any other use, including a nested assignment, stops the search. *)
+				let rec references e = match e.eexpr with
+					| TLocal v -> v == v1
+					| _ -> check_expr references e
 				in
 				begin try
 					let rec loop acc el = match el with
+						| {eexpr = TBinop(OpAssign,{eexpr = TLocal v2},e2)} :: el when v1 == v2 ->
+							List.rev_append acc ({ev with eexpr = TVar(v1,Some e2)} :: el)
 						| e :: el ->
-							let e = replace false e in
-							if !found then (List.rev (e :: acc)) @ el
-							else loop (e :: acc) el
+							if references e then raise Exit;
+							loop (e :: acc) el
 						| [] ->
-							List.rev acc
+							raise Exit
 					in
 					let el = loop [] el in
-					if not !found then raise Exit;
-					state#changed;
-					state#dec_writes v1;
+					changed := true;
+					change_writes v1 (-1);
 					fuse acc el
 				with Exit ->
 					fuse (ev :: acc) el
@@ -907,7 +907,7 @@ module Fusion = struct
 					begin try
 						let ev = replace ev in
 						if not !found then raise Exit;
-						state#changed;
+						changed := true;
 						fuse acc (ev :: el)
 					with Exit ->
 						fuse (ev :: acc) (e2 :: el)
@@ -938,13 +938,13 @@ module Fusion = struct
 					in
 					begin match e2.eexpr with
 						| TBinop(op2,{eexpr = TLocal v2},{eexpr = TConst (TInt i32)}) when v == v2 && Int32.to_int i32 = 1 && ops_match op op2 ->
-							state#changed;
-							state#dec_reads v2;
+							changed := true;
+							dec_reads v2;
 							let e = (f {e1 with eexpr = TUnop(op,Postfix,ev)}) in
 							fuse (e :: acc) el
 						| TLocal v2 when v == v2 ->
-							state#changed;
-							state#dec_reads v2;
+							changed := true;
+							dec_reads v2;
 							let e = (f {e1 with eexpr = TUnop(op,Prefix,ev)}) in
 							fuse (e :: acc) el
 						| _ ->
@@ -955,14 +955,14 @@ module Fusion = struct
 				end
 			| {eexpr = TBinop(OpAssign,e1,{eexpr = TBinop(op,e2,e3)})} as e :: el when use_assign_op com op e1 e2 e3 ->
 				let rec loop e = match e.eexpr with
-					| TLocal v -> state#dec_reads v;
+					| TLocal v -> dec_reads v;
 					| _ -> Type.iter loop e
 				in
 				loop e1;
-				state#changed;
+				changed := true;
 				fuse acc ({e with eexpr = TBinop(OpAssignOp op,e1,e3)} :: el)
 			| {eexpr = TBinop(OpAssignOp _,e1,_)} as eop :: ({eexpr = TVar(v,Some e2)} as evar) :: el when Texpr.equal e1 e2 ->
-				state#changed;
+				changed := true;
 				fuse ({evar with eexpr = TVar(v,Some eop)} :: acc) el
 			| e1 :: el ->
 				fuse (e1 :: acc) el
@@ -990,10 +990,10 @@ module Fusion = struct
 			let el = fuse [] el in
 			let el = block_element [] el in
 			let rec fuse_loop el =
-				state#reset;
+				changed := false;
 				let el = fuse [] el in
 				let el = block_element [] el in
-				if state#did_change then fuse_loop el else el
+				if !changed then fuse_loop el else el
 			in
 			let el = fuse_loop el in
 			mk (TBlock el) t p
