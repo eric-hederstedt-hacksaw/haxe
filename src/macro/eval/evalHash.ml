@@ -24,15 +24,27 @@ module ReverseMap = Hashtbl.Make(struct
 	let hash i = i
 end)
 
-let reverse_map = ReverseMap.create 0
+(* Keep the first hash in each slot directly, and use the table only for
+   overflow. The frequently used macro field names are registered early.
+   The last name registered for a given hash must win in both cases. *)
+let keys = Array.make 16384 (-1)
+let names = Array.make (Array.length keys) ""
+let overflow = ReverseMap.create 0
 
-let rev_hash i = ReverseMap.find reverse_map i
+let rev_hash i =
+	let slot = i land (Array.length keys - 1) in
+	if i >= 0 && keys.(slot) = i then names.(slot) else ReverseMap.find overflow i
 
 let hash f =
 	let i = Hashtbl.hash f in
-	(* The macro API repeatedly registers the same field name literals. *)
-	if not (try rev_hash i == f with Not_found -> false) then
-		ReverseMap.replace reverse_map i f;
+	let slot = i land (Array.length keys - 1) in
+	if keys.(slot) = i then begin
+		if names.(slot) != f then names.(slot) <- f
+	end else if keys.(slot) = -1 then begin
+		keys.(slot) <- i;
+		names.(slot) <- f
+	end else
+		ReverseMap.replace overflow i f;
 	i
 
 let path_hash path = hash (Globals.s_type_path path)
