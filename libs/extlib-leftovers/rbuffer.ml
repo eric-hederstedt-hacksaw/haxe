@@ -163,8 +163,14 @@ let alloc b len =
   end
 
 let safe_add_substring b s offset len =
-  let str, pos = alloc b len in
-  String.blit s offset str pos len
+  let pos = b.position in
+  if len <= Bytes.length b.buffer - pos then begin
+    String.blit s offset b.buffer pos len;
+    b.position <- pos + len
+  end else begin
+    let str, pos = alloc b len in
+    String.blit s offset str pos len
+  end
 
 let add_substring b s offset len =
   if offset < 0 || len < 0 || offset > String.length s - len

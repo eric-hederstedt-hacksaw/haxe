@@ -36,19 +36,36 @@ let check_uppercase x =
 	else if not (starts_uppercase_identifier x) then
 		failwith "Class name must start with an uppercase letter"
 
-let add_escaped ?(hex=true) b s len =
-	for i = 0 to len - 1 do
-		match s.[i] with
+let rec next_escape s len i =
+	if i = len then i else
+	match s.[i] with
+	| '\000'..'\031' | '"' | '\\' -> i
+	| _ -> next_escape s len (i + 1)
+
+(* Copy unescaped spans at once. The last source-map chunk can be shorter
+   than its backing string, so only scan up to len. *)
+let rec add_escaped_from hex b s len start i =
+	if i > start then Buffer.add_substring b s start (i - start);
+	if i < len then begin
+		begin match s.[i] with
 		| '\n' -> Buffer.add_string b "\\n"
 		| '\t' -> Buffer.add_string b "\\t"
 		| '\r' -> Buffer.add_string b "\\r"
 		| '"' -> Buffer.add_string b "\\\""
 		| '\\' -> Buffer.add_string b "\\\\"
-		| c when int_of_char c < 32 && hex -> Buffer.add_string b (Printf.sprintf "\\x%.2X" (int_of_char c))
+		| c when hex -> Buffer.add_string b (Printf.sprintf "\\x%.2X" (int_of_char c))
 		| c -> Buffer.add_char b c
-	done
+		end;
+		add_escaped_from hex b s len (i + 1) (next_escape s len (i + 1))
+	end
+
+let add_escaped ?(hex=true) b s len =
+	if len > 0 then add_escaped_from hex b s len 0 (next_escape s len 0)
 
 let s_escape ?(hex=true) s =
-	let b = Buffer.create (String.length s) in
-	add_escaped ~hex b s (String.length s);
+	let len = String.length s in
+	let first = next_escape s len 0 in
+	if first = len then s else
+	let b = Buffer.create len in
+	add_escaped_from hex b s len 0 first;
 	Buffer.contents b
