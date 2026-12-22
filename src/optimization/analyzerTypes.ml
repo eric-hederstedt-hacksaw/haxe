@@ -100,10 +100,12 @@ module BasicBlock = struct
 		(* elements *)
 		bb_el : texpr DynArray.t;             (* The block expressions *)
 		bb_phi : texpr DynArray.t;            (* SSA-phi expressions *)
+		mutable bb_phi_visit : int;           (* Last variable index considered for phi insertion *)
 		mutable bb_terminator : terminator_kind;
 		(* relations *)
 		mutable bb_outgoing : cfg_edge list;  (* Outgoing edges *)
 		mutable bb_incoming : cfg_edge list;  (* Incoming edges *)
+		mutable bb_dfs : int;                 (* DFS index during dominator inference, -1 if unvisited *)
 		mutable bb_dominator : t;             (* The block's dominator *)
 		mutable bb_dominated : t list;        (* The dominated blocks *)
 		mutable bb_df : t list;               (* The dominance frontier *)
@@ -196,9 +198,11 @@ module BasicBlock = struct
 			bb_flags = 0;
 			bb_el = DynArray.create();
 			bb_phi = DynArray.create();
+			bb_phi_visit = -1;
 			bb_terminator = TermNone;
 			bb_outgoing = [];
 			bb_incoming = [];
+			bb_dfs = -1;
 			bb_dominator = bb;
 			bb_dominated = [];
 			bb_df = [];
@@ -418,87 +422,65 @@ module Graph = struct
 	(* Infers the immediate dominators for all reachable blocks. This function can be run multiple times
 	   in case an update is necessary. *)
 	let infer_immediate_dominators g =
-		let info = Hashtbl.create 0 in
 		let nodes = DynArray.create () in
-		let get_info i = Hashtbl.find info i in
-		let add_info bb bb_parent =
+		let get_info bb = DynArray.get nodes bb.bb_dfs in
+		let rec loop bb_parent bb =
+			bb.bb_dominated <- [];
+			bb.bb_dfs <- DynArray.length nodes;
 			let rec bbi = {
 				bb = bb;
 				parent = bbi;
 				idom = bbi;
-				semi = DynArray.length nodes;
+				semi = bb.bb_dfs;
 				label = bbi;
 				ancestor = bbi;
 				bucket = [];
 			} in
-			let bbi = if bb == bb_parent then bbi else {bbi with parent = get_info bb_parent.bb_id} in
-			Hashtbl.add info bb.bb_id bbi;
+			(* Keep the original label separate: it retains its DFS number even
+			   when the working record's semi changes. *)
+			let bbi = if bb == bb_parent then bbi else {bbi with parent = get_info bb_parent} in
 			DynArray.add nodes bbi;
-		in
-		let rec loop bb_parent bb =
-			bb.bb_dominated <- [];
-			add_info bb bb_parent;
 			List.iter (fun edge ->
 				let bb_to = edge.cfg_to in
-				if not (Hashtbl.mem info bb_to.bb_id) then
+				if bb_to.bb_dfs = -1 then
 					loop bb bb_to
 			) bb.bb_outgoing
 		in
 		loop g.g_root g.g_root;
-		let compress bbi =
-			let rec loop l bbi =
-				if bbi.ancestor == bbi then l else loop (bbi :: l) bbi.ancestor
-			in
-			let worklist = loop [bbi] bbi.ancestor in
-			match worklist with
-				| a :: worklist ->
-					ignore(List.fold_left (fun (a,min_semi) bbi_desc ->
-						let bbi = bbi_desc.label in
-						if bbi.semi > min_semi then begin
-							bbi_desc.label <- a.label;
-							(bbi_desc,min_semi)
-						end else
-							(bbi_desc,bbi.semi)
-					) (a,a.label.semi) worklist)
-				| [] ->
-					die "" __LOC__
+		(* Visit ancestors first, excluding the root. *)
+		let rec path acc v =
+			let a = v.ancestor in
+			if a == a.ancestor then acc else path (v :: acc) a
 		in
 		let eval v =
-			let bbi = get_info v in
-			if bbi.ancestor != bbi then begin
-				compress bbi;
-				bbi.label
-			end else
-				bbi
+			List.iter (fun v ->
+				let a = v.ancestor in
+				if a.label.semi < v.label.semi then v.label <- a.label
+			) (path [] v);
+			v.label
 		in
-		let rec loop nodes' = match nodes' with
-			| [_] -> ()
-			| [] -> die "" __LOC__
-			| w :: nodes' ->
-				let semi = List.fold_left (fun acc v ->
-					min acc (eval v.cfg_from.bb_id).semi) w.semi w.bb.bb_incoming
-				in
-				w.semi <- semi;
-				let bbi = DynArray.get nodes semi in
-				bbi.bucket <- w :: bbi.bucket;
-				let bbi_p = w.parent in
-				w.ancestor <- bbi_p;
-				List.iter (fun v ->
-					let u = eval v.bb.bb_id in
-					if u.semi < v.semi then
-						v.idom <- u
-					else
-						v.idom <- bbi_p
-				) bbi_p.bucket;
-				bbi_p.bucket <- [];
-				loop nodes'
-		in
-		let l = DynArray.to_list nodes in
-		loop (List.rev l);
-		List.iter (fun w ->
+		for i = DynArray.length nodes - 1 downto 1 do
+			let w = DynArray.get nodes i in
+			let semi = List.fold_left (fun acc edge ->
+				min acc (eval (get_info edge.cfg_from)).semi) w.semi w.bb.bb_incoming
+			in
+			w.semi <- semi;
+			let bbi = DynArray.get nodes semi in
+			bbi.bucket <- w :: bbi.bucket;
+			let parent = w.parent in
+			w.ancestor <- parent;
+			List.iter (fun v ->
+				let u = eval v in
+				v.idom <- if u.semi < v.semi then u else parent
+			) parent.bucket;
+			parent.bucket <- []
+		done;
+		for i = 1 to DynArray.length nodes - 1 do
+			let w = DynArray.get nodes i in
 			if w.idom != (DynArray.get nodes w.semi) then w.idom <- w.idom.idom
-		) (List.tl l);
+		done;
 		DynArray.iter (fun bbi ->
+			bbi.bb.bb_dfs <- -1;
 			if bbi.idom != bbi then begin
 				let bb = bbi.bb in
 				let bb' = bbi.idom.bb in

@@ -57,19 +57,18 @@ module Ssa = struct
 		DynArray.add bb.bb_phi e
 
 	let insert_phi ctx =
-		DynArray.iter (fun vi ->
+		DynArray.iteri (fun i vi ->
 			let v = vi.vi_var in
 			if vi.vi_bb_declare == ctx.graph.g_unreachable then
 				()
 			else begin
-				let done_list = Hashtbl.create 0 in
 				let w = ref vi.vi_writes in
 				while !w <> [] do
 					let x = List.hd !w in
 					w := List.tl !w;
 					List.iter (fun y ->
-						if not (Hashtbl.mem done_list y.bb_id) then begin
-							Hashtbl.add done_list y.bb_id true;
+						if y.bb_phi_visit <> i then begin
+							y.bb_phi_visit <- i;
 							if in_scope y vi.vi_bb_declare then begin
 								add_phi ctx.graph y v;
 								if not (List.memq y vi.vi_writes) then
