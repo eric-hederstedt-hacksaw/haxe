@@ -183,10 +183,14 @@ let type_change_ok com t1 t2 =
 	end
 
 let dynarray_map f d =
-	DynArray.iteri (fun i e -> DynArray.unsafe_set d i (f e)) d
+	for i = 0 to DynArray.length d - 1 do
+		DynArray.unsafe_set d i (f (DynArray.unsafe_get d i))
+	done
 
 let dynarray_mapi f d =
-	DynArray.iteri (fun i e -> DynArray.unsafe_set d i (f i e)) d
+	for i = 0 to DynArray.length d - 1 do
+		DynArray.unsafe_set d i (f i (DynArray.unsafe_get d i))
+	done
 
 (*
 	This module rewrites some expressions to reduce the amount of special cases for subsequent analysis. After analysis

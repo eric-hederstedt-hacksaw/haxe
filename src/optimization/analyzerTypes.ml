@@ -315,9 +315,6 @@ module Graph = struct
 			vi.vi_writes <- bb :: vi.vi_writes;
 		end
 
-	let set_var_value g v bb luk =
-		(get_var_info g v).vi_value <- Some (bb,luk)
-
 	let get_var_value g v =
 		let value = (get_var_info g v).vi_value in
 		let bb,luk = match value with
@@ -330,10 +327,6 @@ module Graph = struct
 
 	let get_var_origin g v =
 		(get_var_info g v).vi_origin
-
-	let add_ssa_edge g v bb luk =
-		let vi = get_var_info g v in
-		vi.vi_ssa_edges <- (bb,luk) :: vi.vi_ssa_edges
 
 	(* nodes *)
 

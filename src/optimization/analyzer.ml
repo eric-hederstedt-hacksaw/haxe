@@ -83,89 +83,99 @@ module Ssa = struct
 	let rec dominates bb_dom bb =
 		bb_dom == bb || bb.bb_dominator == bb_dom || (bb.bb_dominator != bb && dominates bb_dom bb.bb_dominator)
 
-	let update_reaching_def ctx v bb =
-		let vi = get_var_info ctx.graph v in
-		let rec loop = function
-			| Some r as current ->
-				if List.exists (fun bb' -> dominates bb' bb) r.vi_writes then current
-				else loop r.vi_reaching_def
-			| None -> None
-		in
-		vi.vi_reaching_def <- loop vi.vi_reaching_def;
+	(* Each reaching definition is an SSA variable created at its sole write. *)
+	let rec reaching_def bb = function
+		| Some r when not (dominates r.vi_bb_declare bb) -> reaching_def bb r.vi_reaching_def
+		| current -> current
+
+	let update_reaching_def g v bb =
+		let vi = get_var_info g v in
+		vi.vi_reaching_def <- reaching_def bb vi.vi_reaching_def;
 		vi
 
-	let local ctx v bb =
-		match (update_reaching_def ctx v bb).vi_reaching_def with
-			| Some vi -> vi.vi_var
-			| None -> v
+	let read_var g v bb use =
+		let vi = update_reaching_def g v bb in
+		match vi.vi_reaching_def with
+		| Some r ->
+			r.vi_ssa_edges <- use :: r.vi_ssa_edges;
+			r.vi_var
+		| None ->
+			vi.vi_ssa_edges <- use :: vi.vi_ssa_edges;
+			v
 
-	let update_phi ctx edge =
+	let update_phi g edge =
 		let bb = edge.cfg_to in
+		if DynArray.length bb.bb_phi = 0 then () else
 		let rec loop i e =
 			match e.eexpr with
 			| TBinop(OpAssign,({eexpr = TLocal v0} as e1), ({eexpr = TCall({eexpr = TConst (TString "phi")} as ephi,el)} as ecall)) ->
+				let use = bb,LUPhi i in
 				let el = List.map2 (fun e inc ->
 					let bb_pred = inc.cfg_from in
 					if bb_pred != edge.cfg_from then
 						e
 					else match e.eexpr with
 					| TLocal v ->
-						let v' = local ctx v edge.cfg_from in
-						add_ssa_edge ctx.graph v' bb (LUPhi i);
+						let v' = read_var g v bb_pred use in
 						{e with eexpr = TLocal v'}
 					| _ ->
 						die "" __LOC__
 				) el edge.cfg_to.bb_incoming in
 				let ephi = {ecall with eexpr = TCall(ephi,el)} in
-				set_var_value ctx.graph v0 bb (LUPhi i);
+				(get_var_info g v0).vi_value <- Some use;
 				{e with eexpr = TBinop(OpAssign,e1,ephi)}
 			| _ ->
 				Type.map_expr (loop i) e
 		in
 		dynarray_mapi loop bb.bb_phi
 
-	let rec rename_in_block ctx bb =
-		let write_var v luk =
-			let vi = update_reaching_def ctx v bb in
+	let rename g =
+		let write_var v ((bb,_) as use) =
+			let vi = update_reaching_def g v bb in
 			let v' = alloc_var v.v_kind v.v_name v.v_type v.v_pos in
-			let vi' = create_var_info ctx.graph bb v' in
+			let vi' = create_var_info g bb v' in
 			v'.v_meta <- v.v_meta;
 			if has_var_flag v VCaptured then add_var_flag v' VCaptured;
 			add_var_def bb vi';
 			vi'.vi_reaching_def <- vi.vi_reaching_def;
 			vi.vi_reaching_def <- Some vi';
-			vi'.vi_value <- Some (bb,luk);
+			vi'.vi_value <- Some use;
 			vi'.vi_origin <- v;
 			v'
 		in
-		let rec loop luk e = match e.eexpr with
-			| TLocal v ->
-				let v' = local ctx v bb in
-				add_ssa_edge ctx.graph v' bb luk;
-				{e with eexpr = TLocal v'}
-			| TVar(v,Some e1) ->
-				let e1 = (loop luk) e1 in
-				let v' = write_var v luk in
-				{e with eexpr = TVar(v',Some e1)}
-			| TBinop(OpAssign,({eexpr = TLocal v} as e1),e2) ->
-				let e2 = (loop luk) e2 in
-				let v' = write_var v luk in
-				{e with eexpr = TBinop(OpAssign,{e1 with eexpr = TLocal v'},e2)};
-			| TCall({eexpr = TConst (TString "phi")},_) ->
-				e
-			| _ ->
-				Type.map_expr (loop luk) e
+		let rename_expr bb luk e =
+			let use = bb,luk in
+			let rec loop e = match e.eexpr with
+				| TLocal v ->
+					let v' = read_var g v bb use in
+					if v' == v then e else {e with eexpr = TLocal v'}
+				| TVar(v,Some e1) ->
+					let e1 = loop e1 in
+					let v' = write_var v use in
+					{e with eexpr = TVar(v',Some e1)}
+				| TBinop(OpAssign,({eexpr = TLocal v} as e1),e2) ->
+					let e2 = loop e2 in
+					let v' = write_var v use in
+					{e with eexpr = TBinop(OpAssign,{e1 with eexpr = TLocal v'},e2)}
+				| TCall({eexpr = TConst (TString "phi")},_) ->
+					e
+				| _ ->
+					Type.map_expr loop e
+			in
+			loop e
 		in
-		dynarray_mapi (fun i e -> loop (LUPhi i) e) bb.bb_phi;
-		dynarray_mapi (fun i e -> loop (LUEl i) e) bb.bb_el;
-		bb.bb_terminator <- BasicBlock.terminator_map (loop LUTerm) bb.bb_terminator;
-		List.iter (update_phi ctx) bb.bb_outgoing;
-		List.iter (rename_in_block ctx) bb.bb_dominated
+		let update = update_phi g in
+		iter_dom_tree g (fun bb ->
+			dynarray_mapi (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
+			dynarray_mapi (fun i e -> rename_expr bb (LUEl i) e) bb.bb_el;
+			bb.bb_terminator <- terminator_map (rename_expr bb LUTerm) bb.bb_terminator;
+			List.iter update bb.bb_outgoing
+		)
 
 	let apply ctx =
 		Graph.infer_dominance_frontier ctx.graph;
 		insert_phi ctx;
-		rename_in_block ctx ctx.graph.g_root
+		rename ctx.graph
 end
 
 module type DataFlowApi = sig
