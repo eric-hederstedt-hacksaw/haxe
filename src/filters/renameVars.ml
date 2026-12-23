@@ -80,24 +80,27 @@ let init com =
 	) com.config.pf_scoping.vs_flags;
 	ri
 
+module Bindings = Hashtbl.Make(struct
+	type t = int
+	let equal (a : int) b = a = b
+	let hash id = id
+end)
+
+type declaration = {
+	var : tvar;
+	mutable last_use : int ref;
+	mutable overlaps : tvar IntMap.t;
+}
+
 type scope = {
 	(** Parent scope *)
 	parent : scope option;
 	(** Child scopes *)
 	mutable children : scope list;
-	(**
-		Pairs of "variable declared => the list of variables it overlaps with".
-		That list contains variables, which were declared _before_ the current one, but
-		used _after_ the current one was declared.
-		Example:
-		```
-		var a = 123;
-		var b = 324;
-		trace(a);
-		```
-		in this example `b` overlaps with `a`.
-	*)
-	mutable own_vars : (tvar * (tvar IntMap.t ref)) list;
+	mutable own_vars : declaration list;
+	bindings : declaration Bindings.t;
+	(** Number of declarations so far. All uses in a loop share its end position. *)
+	mutable position : int ref;
 	(** Variables declared outside of this scope, but used inside of it *)
 	mutable foreign_vars : tvar IntMap.t;
 	(** List of variables used in current loop *)
@@ -113,28 +116,17 @@ type rename_context = {
 	rc_switch_cases_no_blocks : bool;
 	rc_scope : var_scope;
 	rc_global_reserved : (string,unit) Hashtbl.t;
-	mutable rc_reserved : bool StringMap.t;
+	rc_reserved : string option;
+	rc_ranges : bool;
 }
-
-(**
-	Make `name` a reserved word.
-	No local variable will be allowed to have such name.
-*)
-let reserve_ctx rc name =
-	rc.rc_reserved <- StringMap.add name true rc.rc_reserved
-
-(**
-	Make `name` a reserved word.
-	No local variable will be allowed to have such name.
-*)
-let reserve reserved name =
-	reserved := StringMap.add name true !reserved
 
 let create_scope parent =
 	let scope = {
 		parent = parent;
 		children = [];
 		own_vars = [];
+		bindings = Bindings.create 0;
+		position = ref 0;
 		foreign_vars = IntMap.empty;
 		loop_vars = ref IntMap.empty;
 		loop_count = 0;
@@ -145,7 +137,7 @@ let create_scope parent =
 (**
 	Invoked for each `TVar v` texpr_expr
 *)
-let declare_var rc scope v =
+let declare_with_overlaps rc scope v =
 	let overlaps =
 		if not rc.rc_hoisting || IntMap.is_empty scope.foreign_vars then
 			if scope.loop_count = 0 then IntMap.empty
@@ -162,28 +154,28 @@ let declare_var rc scope v =
 				!overlaps
 			end
 	in
-	scope.own_vars <- (v, ref overlaps) :: scope.own_vars;
+	scope.own_vars <- {var = v; last_use = scope.position; overlaps} :: scope.own_vars;
 	if scope.loop_count > 0 then
 		scope.loop_vars := IntMap.add v.v_id v !(scope.loop_vars)
 
 (**
 	Invoked for each `TLocal v` texr_expr
 *)
-let rec use_var rc scope v =
+let rec use_with_overlaps rc scope v =
 	let rec loop declarations =
 		match declarations with
 		| [] ->
 			if (rc.rc_no_shadowing || rc.rc_hoisting) && not (IntMap.mem v.v_id scope.foreign_vars) then
 				scope.foreign_vars <- IntMap.add v.v_id v scope.foreign_vars;
 			(match scope.parent with
-			| Some parent -> use_var rc parent v
+			| Some parent -> use_with_overlaps rc parent v
 			| None -> raise (Failure "Failed to locate variable declaration")
 			)
-		| (d, _) :: _ when d == v -> ()
-		| (_, overlaps) :: rest ->
+		| d :: _ when d.var == v -> ()
+		| d :: rest ->
 			(* A previous use already covered all earlier declarations. *)
-			if not (IntMap.mem v.v_id !overlaps) then begin
-				overlaps := IntMap.add v.v_id v !overlaps;
+			if not (IntMap.mem v.v_id d.overlaps) then begin
+				d.overlaps <- IntMap.add v.v_id v d.overlaps;
 				loop rest
 			end
 	in
@@ -191,7 +183,40 @@ let rec use_var rc scope v =
 	if scope.loop_count > 0 && not (IntMap.mem v.v_id !(scope.loop_vars)) then
 		scope.loop_vars := IntMap.add v.v_id v !(scope.loop_vars)
 
+(* Record the last declaration crossed by each binding, instead of adding it
+   to every intervening declaration's overlap set. If an ID is bound more
+   than once, fall back to explicit overlaps before changing any names. *)
+exception Rebound
+
+let bind scope v =
+	let d = {var = v; last_use = scope.position; overlaps = IntMap.empty} in
+	Bindings.add scope.bindings v.v_id d;
+	d
+
+let declare_var rc scope v =
+	if not rc.rc_ranges then declare_with_overlaps rc scope v else begin
+		if Bindings.mem scope.bindings v.v_id then raise Rebound;
+		if scope.loop_count = 0 then scope.position <- ref (!(scope.position) + 1)
+		else incr scope.position;
+		scope.own_vars <- bind scope v :: scope.own_vars
+	end
+
+let rec use_var rc scope v =
+	if not rc.rc_ranges then use_with_overlaps rc scope v else
+	match Bindings.find scope.bindings v.v_id with
+	| d ->
+		if d.var != v then raise Rebound;
+		d.last_use <- scope.position
+	| exception Not_found ->
+		match scope.parent with
+		| None -> raise (Failure "Failed to locate variable declaration")
+		| Some parent ->
+			ignore (bind scope v);
+			scope.foreign_vars <- IntMap.add v.v_id v scope.foreign_vars;
+			use_var rc parent v
+
 let collect_loop scope fn =
+	if scope.loop_count = 0 then scope.position <- ref !(scope.position);
 	scope.loop_count <- scope.loop_count + 1;
 	fn();
 	scope.loop_count <- scope.loop_count - 1;
@@ -275,7 +300,8 @@ let trailing_numbers = Str.regexp "[0-9]+$"
 (**
 	Rename `v` if needed
 *)
-let maybe_rename_var rc reserved (v,overlaps) =
+let maybe_rename_var rc reserved index d =
+	let v = d.var in
 	let commit name =
 		v.v_meta <- (Meta.RealPath,[EConst (String(v.v_name,SDoubleQuotes)),null_pos],null_pos) :: v.v_meta;
 		v.v_name <- name
@@ -290,24 +316,37 @@ let maybe_rename_var rc reserved (v,overlaps) =
 	let same_name _ o = !name = o.v_name in
 	while (
 		Hashtbl.mem rc.rc_global_reserved !name
-		|| StringMap.mem !name !reserved
-		|| IntMap.exists same_name !overlaps
+		|| (match Hashtbl.find_opt reserved !name with Some last -> last > index | None -> false)
+		|| (not (IntMap.is_empty d.overlaps) && IntMap.exists same_name d.overlaps)
 	) do
 		incr count;
 		name := v.v_name ^ (string_of_int !count);
 	done;
 	commit !name;
-	if rc.rc_no_shadowing || (has_var_flag v VCaptured && rc.rc_hoisting) then reserve reserved v.v_name
+	if rc.rc_no_shadowing || (has_var_flag v VCaptured && rc.rc_hoisting) then Hashtbl.replace reserved v.v_name max_int
+	else if !(d.last_use) > index + 1 then Hashtbl.replace reserved v.v_name !(d.last_use)
 
 (**
 	Rename variables found in `scope`
 *)
-let rec rename_vars rc scope =
-	let reserved = ref rc.rc_reserved in
-	if (rc.rc_hoisting || rc.rc_no_shadowing) && not (IntMap.is_empty scope.foreign_vars) then
-		IntMap.iter (fun _ v -> reserve reserved v.v_name) scope.foreign_vars;
-	List.iter (maybe_rename_var rc reserved) (List.rev scope.own_vars);
-	List.iter (rename_vars rc) scope.children
+let rec rename_vars rc reserved scope =
+	(* Foreign bindings are read from their variables after the parent has
+	   been renamed, so the name table can be reused for each child. *)
+	if scope.own_vars <> [] then begin
+		Hashtbl.clear reserved;
+		Option.may (fun name -> Hashtbl.add reserved name max_int) rc.rc_reserved;
+		IntMap.iter (fun id v ->
+			if rc.rc_hoisting || rc.rc_no_shadowing then Hashtbl.replace reserved v.v_name max_int
+			else begin
+				let last = !((Bindings.find scope.bindings id).last_use) in
+				match Hashtbl.find_opt reserved v.v_name with
+				| Some n when n >= last -> ()
+				| _ -> Hashtbl.replace reserved v.v_name last
+			end
+		) scope.foreign_vars;
+		List.iteri (maybe_rename_var rc reserved) (List.rev scope.own_vars)
+	end;
+	List.iter (rename_vars rc reserved) scope.children
 
 (**
 	Rename local variables in `e` expression if needed.
@@ -321,15 +360,18 @@ let run cl_path ri e =
 			rc_no_catch_var_shadowing = ri.ri_no_catch_var_shadowing;
 			rc_switch_cases_no_blocks = ri.ri_switch_cases_no_blocks;
 			rc_global_reserved = ri.ri_reserved;
-			rc_reserved = StringMap.empty;
+			rc_reserved = (if ri.ri_reserve_current_top_level_symbol then
+				match cl_path with s :: _,_ | [],s -> Some s
+			else None);
+			rc_ranges = true;
 		} in
-		if ri.ri_reserve_current_top_level_symbol then begin
-			match cl_path with
-			| s :: _,_ | [],s -> reserve_ctx rc s
-		end;
-		let scope = create_scope None in
-		collect_vars rc scope e;
-		rename_vars rc scope;
+		let collect rc =
+			let scope = create_scope None in
+			collect_vars rc scope e;
+			scope
+		in
+		let scope = try collect rc with Rebound -> collect { rc with rc_ranges = false } in
+		rename_vars rc (Hashtbl.create 0) scope;
 	with Failure msg ->
 		die ~p:e.epos msg __LOC__
 	);
