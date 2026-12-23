@@ -112,6 +112,56 @@ let error m p = raise (Error (m,p))
 
 let special_identifier_files : (Path.UniqueKey.t,string) Hashtbl.t = Hashtbl.create 0
 
+(* Camlp5 only reads token generators here. Keep the pending token and
+   any explicit lookahead on the stream, independently of TokenCache. *)
+module Stream = struct
+	exception Failure = Stream.Failure
+	exception Error = Stream.Error
+
+	type 'a t = {
+		read : int -> 'a option;
+		mutable count : int;
+		mutable pending : 'a option list;
+	}
+
+	let from read = {read; count = 0; pending = []}
+	let count s = s.count
+
+	let peek s = match s.pending with
+		| v :: _ -> v
+		| [] ->
+			let v = s.read s.count in
+			s.pending <- [v];
+			v
+
+	let junk s = match s.pending with
+		| _ :: rest ->
+			s.count <- s.count + 1;
+			s.pending <- rest
+		| [] ->
+			match s.read s.count with
+			| Some _ -> s.count <- s.count + 1
+			| None -> s.pending <- [None]
+
+	(* Restore only on success. If lexing throws, the parser expects to
+	   have consumed the tokens up to the failure. *)
+	let rec take n s =
+		if n <= 0 then [] else
+		match peek s with
+		| None -> []
+		| Some v as token ->
+			junk s;
+			let rest = take (n - 1) s in
+			s.pending <- token :: s.pending;
+			v :: rest
+
+	let npeek n s =
+		let start = s.count in
+		let l = take n s in
+		s.count <- start;
+		l
+end
+
 module TokenCache = struct
 	(* Keep the complete history for syntax recovery and conditional parsing.
 	   Grow in small chunks so that appending tokens neither copies the history
