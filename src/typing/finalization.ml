@@ -97,10 +97,15 @@ let finalize ctx =
 			in
 			loop []
 
-type state =
-	| Generating
-	| Done
-	| NotYet
+type state = {
+	state_path : path;
+	mutable generating : bool;
+	next : state option;
+}
+
+let rec find_state p = function
+	| Some s when s.state_path != p && s.state_path <> p -> find_state p s.next
+	| state -> state
 
 module PreviousModules = Hashtbl.Make(struct
 	type t = module_def
@@ -133,26 +138,30 @@ let sort_modules com (modules : (path,module_def) lookup) =
 
 let sort_types com (modules : (path,module_def) lookup) =
 	let types = ref [] in
-	let states = Hashtbl.create 0 in
-	let state p = try Hashtbl.find states p with Not_found -> NotYet in
+	let sorted_modules = sort_modules com modules in
+	(* Each path is inserted once. Keep its entry through the recursive walk
+	   so finishing a type doesn't require another hash and lookup. *)
+	let count = List.fold_left (fun n m -> n + List.length m.m_types) 0 sorted_modules in
+	let states = Array.make (max 1 count) None in
 	let statics = ref PMap.empty in
 
 	let rec loop t =
 		let p = t_path t in
-		match state p with
-		| Done -> ()
-		| Generating ->
+		let i = Hashtbl.hash p mod Array.length states in
+		match find_state p states.(i) with
+		| Some {generating = false} -> ()
+		| Some _ ->
 			com.warning WStaticInitOrder [] ("Warning : maybe loop in static generation of " ^ s_type_path p) (t_infos t).mt_pos;
-		| NotYet ->
-			Hashtbl.add states p Generating;
-			let t = (match t with
+		| None ->
+			let s = {state_path = p; generating = true; next = states.(i)} in
+			states.(i) <- Some s;
+			(match t with
 			| TClassDecl c ->
-				walk_class p c;
-				t
+				walk_class p c
 			| TEnumDecl _ | TTypeDecl _ | TAbstractDecl _ ->
-				t
-			) in
-			Hashtbl.replace states p Done;
+				()
+			);
+			s.generating <- false;
 			types := t :: !types
 
 	and loop_class p c =
@@ -222,7 +231,6 @@ let sort_types com (modules : (path,module_def) lookup) =
 		) c.cl_statics
 
 	in
-	let sorted_modules = sort_modules com modules in
 	List.iter (fun m -> List.iter loop m.m_types) sorted_modules;
 	List.rev !types, sorted_modules
 
