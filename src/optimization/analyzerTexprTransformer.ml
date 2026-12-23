@@ -88,8 +88,10 @@ let rec func ctx bb tf t p =
 		if ExtType.is_void (follow t) then Error.typing_error "Cannot use Void as value" p
 	in
 	let push_name s =
-		ctx.name_stack <- s :: ctx.name_stack;
-		(fun () -> ctx.name_stack <- List.tl ctx.name_stack)
+		ctx.name_stack <- s :: ctx.name_stack
+	in
+	let pop_name () =
+		ctx.name_stack <- List.tl ctx.name_stack
 	in
 	let check_ref v e = if ExtType.has_reference_semantics v.v_type then match (Texpr.skip e).eexpr with
 		| TLocal v' -> add_var_flag v' VCaptured
@@ -282,32 +284,38 @@ let rec func ctx bb tf t p =
 			| _ ->
 				bb,e
 		in
-		let generate bb e =
-			let ev = mk (TLocal v) v.v_type p in
-			let was_assigned = ref false in
-			let assign e =
-				if not !was_assigned then begin
-					was_assigned := true;
-					add_texpr bb (mk (TVar(v,None)) ctx.com.basic.tvoid ev.epos);
-				end;
-				mk (TBinop(OpAssign,ev,e)) ev.etype ev.epos
-			in
-			let close = push_name v.v_name in
-			let bb = try
-				block_element_plus bb (map_values assign e) (fun e -> mk (TVar(v,Some e)) ctx.com.basic.tvoid ev.epos)
-			with Exit ->
-				let bb,e = value bb e in
-				add_texpr bb (mk (TVar(v,Some e)) ctx.com.basic.tvoid ev.epos);
-				bb
-			in
-			close();
-			bb
-		in
 		try
 			let bb,e = loop bb e in
-			generate bb e
+			push_name v.v_name;
+			(* Blocks and parentheses are already stripped. Only prepare
+			   assignments for roots that map_values can split or terminate. *)
+			let bb = match e.eexpr with
+				| TIf _ | TSwitch _ | TTry _ | TMeta _ | TBreak | TContinue | TThrow _ | TReturn _ ->
+					let ev = mk (TLocal v) v.v_type p in
+					let was_assigned = ref false in
+					let assign e =
+						if not !was_assigned then begin
+							was_assigned := true;
+							add_texpr bb (mk (TVar(v,None)) ctx.com.basic.tvoid p);
+						end;
+						mk (TBinop(OpAssign,ev,e)) ev.etype p
+					in
+					begin try
+						block_element_plus bb (map_values assign e) (fun e -> mk (TVar(v,Some e)) ctx.com.basic.tvoid p)
+					with Exit ->
+						declare_value bb v e p
+					end
+				| _ ->
+					declare_value bb v e p
+			in
+			pop_name();
+			bb
 		with Exit ->
 			g.g_unreachable
+	and declare_value bb v e p =
+		let bb,e = value bb e in
+		add_texpr bb (mk (TVar(v,Some e)) ctx.com.basic.tvoid p);
+		bb
 	and block_element_plus bb (e,efinal) f =
 		let bb = block_element bb e in
 		let bb = match efinal with
@@ -371,7 +379,7 @@ let rec func ctx bb tf t p =
 			let assign e =
 				mk (TBinop(OpAssign,e1,e)) e.etype e.epos
 			in
-			let close = push_name v.v_name in
+			push_name v.v_name;
 			let bb = try
 				block_element_value bb e2 assign
 			with Exit ->
@@ -379,7 +387,7 @@ let rec func ctx bb tf t p =
 				add_texpr bb {e with eexpr = TBinop(OpAssign,e1,e2)};
 				bb
 			in
-			close();
+			pop_name();
 			bb
 		(* branching *)
 		| TMeta((Meta.MergeBlock,_,_),{eexpr = TBlock el}) ->
