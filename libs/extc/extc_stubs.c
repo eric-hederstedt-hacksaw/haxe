@@ -589,6 +589,16 @@ CAMLprim value haxe_prefetch_dce(value site, value earlier) {
 	return Val_unit;
 }
 
+/* Related expressions often occupy adjacent cache lines. On x86-64
+ * prefetch is non-faulting, even at a heap boundary. Compute the hints
+ * as integers; neither address is dereferenced. */
+static inline void prefetch_neighbors(value v) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+	__builtin_prefetch((const void *)((uintnat)v - 64));
+	__builtin_prefetch((const void *)((uintnat)v + 64));
+#endif
+}
+
 /* For a cold block, fetch the expression variants first, then their
  * arguments. Only look at a bounded prefix, even for short-circuit walks.
  * Both Ast.expr and texpr start with the variant. Only JS generation
@@ -599,11 +609,14 @@ static inline value prefetch_expr_block(value el, int positions) {
 		value stop = el;
 		for (int i = 0; i < 48 && Is_block(stop); ++i) {
 			value e = Field(stop, 0);
+			prefetch_neighbors(e);
 			if (positions)
 				__builtin_prefetch((const void *)Field(e, 2));
 			value node = Field(e, 0);
-			if (Is_block(node))
+			if (Is_block(node)) {
 				__builtin_prefetch((const void *)Hp_val(node));
+				prefetch_neighbors(node);
+			}
 			stop = Field(stop, 1);
 		}
 		for (; el != stop; el = Field(el, 1)) {
@@ -611,8 +624,10 @@ static inline value prefetch_expr_block(value el, int positions) {
 			if (Is_block(node)) {
 				for (mlsize_t i = 0; i < Wosize_val(node); ++i) {
 					value arg = Field(node, i);
-					if (Is_block(arg))
+					if (Is_block(arg)) {
 						__builtin_prefetch((const void *)Hp_val(arg));
+						prefetch_neighbors(arg);
+					}
 				}
 			}
 		}
