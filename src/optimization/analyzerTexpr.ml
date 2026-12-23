@@ -111,26 +111,34 @@ let target_handles_side_effect_order com = match com.platform with
 	| Php -> false
 	| _ -> true
 
-let rec can_be_used_as_value com e =
-	let rec loop e = match e.eexpr with
-		| TBlock [e] -> loop e
-		| TBlock _ | TSwitch _ | TTry _ -> raise Exit
-		| TCall({eexpr = TConst (TString "phi")},_) -> raise Exit
-		(* | TCall _ | TNew _ when (match com.platform with Cpp | Php -> true | _ -> false) -> raise Exit *)
-		| TReturn _ | TThrow _ | TBreak | TContinue -> raise Exit
-		| TUnop((Increment | Decrement),_,_) when not (target_handles_unops com) -> raise Exit
-		| TFunction _ -> ()
-		| _ -> Type.iter loop e
+type value_kind =
+	| NotValue
+	| SimpleValue
+	| CheckExtern
+
+(* A complete value walk can also rule out extern accesses. Function bodies
+   are skipped by the value check, so they still need the purity walk. *)
+let make_value_check com =
+	let kind = ref SimpleValue in
+	let rec invalid e = match e.eexpr with
+		| TBlock [e] -> invalid e
+		| TBlock _ | TSwitch _ | TTry _ -> true
+		| TCall({eexpr = TConst (TString "phi")},_) -> true
+		| TReturn _ | TThrow _ | TBreak | TContinue -> true
+		| TUnop((Increment | Decrement),_,_) when not (target_handles_unops com) -> true
+		| TField(ef,(FStatic(cl,_) | FInstance(cl,_,_))) when has_class_flag cl CExtern ->
+			kind := CheckExtern;
+			invalid ef
+		| TFunction _ -> kind := CheckExtern; false
+		| _ -> check_expr invalid e
 	in
-	try
-		begin match com.platform,e.eexpr with
-			| (Cs | Cpp | Java | Flash | Lua),TConst TNull -> raise Exit
-			| _ -> ()
-		end;
-		loop e;
-		true
-	with Exit ->
-		false
+	fun e -> match com.platform,e.eexpr with
+	| (Cs | Cpp | Java | Flash | Lua),TConst TNull -> NotValue
+	| _ ->
+		kind := SimpleValue;
+		if invalid e then NotValue else !kind
+
+let can_be_used_as_value com e = make_value_check com e <> NotValue
 
 let wrap_meta s e =
 	mk (TMeta((Meta.Custom s,[],e.epos),e)) e.etype e.epos
@@ -595,10 +603,12 @@ module Fusion = struct
 			fun ?(loop_bottom=false) acc el ->
 				AnalyzerTypes.time_pass actx ["<-";"fusion";"block_element"] (block_element ~loop_bottom acc) el
 		in
+		let check_value = make_value_check com in
 		let can_be_fused v e =
 			let {reads = num_uses; writes = num_writes; _} = usage vars v in
 			let single_use = num_uses <= 1 && num_writes = 0 in
-			let can_be_used_as_value = (single_use || config.fusion_debug) && can_be_used_as_value com e in
+			let kind = if single_use || config.fusion_debug then check_value e else NotValue in
+			let can_be_used_as_value = kind <> NotValue in
 			let is_compiler_generated = match v.v_kind with VUser _ | VInlined -> false | _ -> true in
 			let has_type_params = match v.v_extra with Some ve when ve.v_params <> [] -> true | _ -> false in
 			let rec is_impure_extern e = match e.eexpr with
@@ -609,7 +619,7 @@ module Fusion = struct
 					)
 				| _ -> check_expr is_impure_extern e
 			in
-			let is_impure_extern = (is_impure_extern e) in
+			let is_impure_extern = kind <> SimpleValue && is_impure_extern e in
 			let has_variable_semantics = ExtType.has_variable_semantics v.v_type in
 			let is_variable_expression = (match e.eexpr with TLocal { v_kind = VUser _ } -> false | _ -> true) in
 			let b = single_use &&
@@ -822,8 +832,8 @@ module Fusion = struct
 				change_writes v1 (-1);
 				fuse (e1 :: acc) el
 			| ({eexpr = TIf(eif,ethen,Some eelse)} as e1) :: el when
-				can_be_used_as_value com e1 &&
 				not (ExtType.is_void e1.etype) &&
+				check_value e1 <> NotValue &&
 				(match com.platform with
 					| Cpp when not (Common.defined com Define.Cppia) -> false
 					| _ -> true)
