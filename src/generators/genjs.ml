@@ -68,6 +68,7 @@ type ctx = {
 	mutable found_expose : bool;
 	mutable catch_vars : texpr list;
 	mutable deprecation_context : DeprecationCheck.deprecation_context;
+	log_type : module_type Lazy.t;
 }
 
 type object_store = {
@@ -652,7 +653,7 @@ let rec gen_call ctx e el in_value =
 		spr ctx "]";
 	| TIdent "`trace", [e;infos] ->
 		if has_feature ctx "haxe.Log.trace" then begin
-			let t = (try List.find (fun t -> t_path t = (["haxe"],"Log")) ctx.com.types with _ -> die "" __LOC__) in
+			let t = (try Lazy.force ctx.log_type with _ -> die "" __LOC__) in
 			spr ctx (ctx.type_accessor t);
 			spr ctx ".trace(";
 			gen_value ctx e;
@@ -1944,6 +1945,7 @@ let alloc_ctx com es_version =
 		found_expose = false;
 		catch_vars = [];
 		deprecation_context = DeprecationCheck.create_context com;
+		log_type = lazy (List.find (fun t -> t_path t = (["haxe"],"Log")) com.types);
 	} in
 
 	ctx.type_accessor <- (fun t ->
