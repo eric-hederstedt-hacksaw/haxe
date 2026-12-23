@@ -237,8 +237,8 @@ class unificator =
 						self#unify_anon_to_anon a_anon b_anon
 					| TInst (a_cls, a_params), TAnon b_anon ->
 						self#unify_class_to_anon a_cls a_params b_anon
-					| TFun a_signature, TFun b_signature ->
-						self#unify_functions a_signature b_signature
+					| TFun(a_args,a_result), TFun(b_args,b_result) ->
+						self#unify_functions a_args a_result b_args b_result
 					(* patterns below are used to reveal real type *)
 					| TLazy f, _ ->
 						self#unify (lazy_type f) b
@@ -303,7 +303,7 @@ class unificator =
 				)
 				b.a_fields
 
-		method private unify_functions (a_args, a_result) (b_args, b_result) =
+		method private unify_functions a_args a_result b_args b_result =
 			(* check return type *)
 			(match b_result with
 				| TAbstract ({ a_path = ([], "Void") }, []) -> ()

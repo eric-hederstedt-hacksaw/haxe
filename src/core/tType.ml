@@ -49,7 +49,7 @@ type t =
 	| TEnum of tenum * tparams
 	| TInst of tclass * tparams
 	| TType of tdef * tparams
-	| TFun of tsignature
+	| TFun of tfun_args * t
 	| TAnon of tanon
 	| TDynamic of t option
 	| TLazy of tlazy ref
@@ -86,7 +86,9 @@ and tlazy =
 	| LProcessing of (unit -> t)
 	| LWait of (unit -> t)
 
-and tsignature = (string * bool * t) list * t
+and tfun_args = (string * bool * t) list
+
+and tsignature = tfun_args * t
 
 and tparams = t list
 

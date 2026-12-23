@@ -1787,7 +1787,7 @@ and type_call_builtin ctx e el mode with_type p =
 	| (EField (e,"bind",efk_todo),p), args ->
 		let e = type_expr ctx e WithType.value in
 		(match follow e.etype with
-			| TFun signature -> type_bind ctx e signature args p
+			| TFun(tl,ret) -> type_bind ctx e (tl,ret) args p
 			| _ -> raise Exit)
 	| (EConst (Ident "$type"),_) , [e] ->
 		begin match fst e with

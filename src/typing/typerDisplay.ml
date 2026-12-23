@@ -284,7 +284,7 @@ let rec handle_signature_display ctx e_ast with_type =
 				| (EField (e,"bind",_),p) ->
 					let e = type_expr ctx e WithType.value in
 					(match follow e.etype with
-						| TFun signature -> e
+						| TFun _ -> e
 						| _ -> def ())
 				| _ ->	def()
 			in
