@@ -109,7 +109,30 @@ let platform_list_help = function
 
 let mk_zero_range_pos p = { p with pmax = p.pmin }
 
-let s_type_path (p,s) = match p with [] -> s | _ -> String.concat "." p ^ "." ^ s
+let s_type_path (p,s) = match p with
+	| [] -> s
+	| _ ->
+		(* Write the package and name into one string, without first
+		   allocating a dotted package and a separate suffix. *)
+		let rec length n = function
+			| [] -> n
+			| part :: rest ->
+				let n = n + String.length part + 1 in
+				if n > Sys.max_string_length then invalid_arg "Bytes.create";
+				length n rest
+		in
+		let rec write b i = function
+			| [] -> i
+			| part :: rest ->
+				let len = String.length part in
+				Bytes.blit_string part 0 b i len;
+				Bytes.set b (i + len) '.';
+				write b (i + len + 1) rest
+		in
+		let b = Bytes.create (length (String.length s) p) in
+		let i = write b 0 p in
+		Bytes.blit_string s 0 b i (String.length s);
+		Bytes.unsafe_to_string b
 
 let starts_with s c =
 	String.length s > 0 && s.[0] = c
