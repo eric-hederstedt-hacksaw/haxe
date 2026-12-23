@@ -95,6 +95,28 @@ let rec func ctx bb tf t p =
 		| TLocal v' -> add_var_flag v' VCaptured
 		| _ -> ()
 	in
+	(* Finish planning the whole argument list before lowering any values.
+	   Nested calls can then reuse the same modified-local table. *)
+	let modified_locals = Hashtbl.create 0 in
+	let might_be_affected,collect_modified_locals = create_affection_checker ~modified_locals () in
+	let rec can_be_optimized e = match e.eexpr with
+		| TBinop _ | TArray _ | TCall _ -> true
+		| TParenthesis e1 -> can_be_optimized e1
+		| _ -> false
+	in
+	let rec plan_values had_side_effect acc = function
+		| [] -> acc
+		| e :: el ->
+			if had_side_effect then begin
+				let bind = might_be_affected e || has_side_effect e || can_be_optimized e in
+				plan_values true ((bind,e) :: acc) el
+			end else begin
+				let side_effect = has_side_effect e in
+				if side_effect then collect_modified_locals e;
+				let opt = can_be_optimized e in
+				plan_values (side_effect || opt) ((opt,e) :: acc) el
+			end
+	in
 	let rec value' bb e = match e.eexpr with
 		| TLocal _ | TIdent _ ->
 			bb,e
@@ -194,31 +216,14 @@ let rec func ctx bb tf t p =
 		no_void e.etype e.epos;
 		bb,e
 	and ordered_value_list bb el =
-		let might_be_affected,collect_modified_locals = create_affection_checker() in
-		let rec can_be_optimized e = match e.eexpr with
-			| TBinop _ | TArray _ | TCall _ -> true
-			| TParenthesis e1 -> can_be_optimized e1
-			| _ -> false
-		in
-		let _,el = List.fold_left (fun (had_side_effect,acc) e ->
-			if had_side_effect then
-				(true,(might_be_affected e || has_side_effect e,can_be_optimized e,e) :: acc)
-			else begin
-				let had_side_effect = has_side_effect e in
-				if had_side_effect then collect_modified_locals e;
-				let opt = can_be_optimized e in
-				(had_side_effect || opt,(false,opt,e) :: acc)
-			end
-		) (false,[]) (List.rev el) in
-		let bb,values = List.fold_left (fun (bb,acc) (aff,opt,e) ->
-			if bb == g.g_unreachable then
-				bb,acc
-			else begin
-				let bb,value = if aff || opt then bind_to_temp bb e else value bb e in
-				bb,(value :: acc)
-			end
-		) (bb,[]) el in
-		bb,List.rev values
+		Hashtbl.clear modified_locals;
+		lower_values bb [] (plan_values false [] (List.rev el))
+	and lower_values bb acc = function
+		| (bind,e) :: el when bb != g.g_unreachable ->
+			let bb,e = if bind then bind_to_temp bb e else value bb e in
+			lower_values bb (e :: acc) el
+		| _ ->
+			bb,List.rev acc
 	and bind_to_temp ?(v=None) bb e =
 		let is_probably_not_affected e e1 fa = match fa with
 			| FAnon cf | FInstance (_,_,cf) | FStatic (_,cf) | FClosure (_,cf) when cf.cf_kind = Method MethNormal -> true

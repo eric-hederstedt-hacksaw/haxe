@@ -41,17 +41,16 @@ let is_read_only_field_access e fa = match fa with
 			| _ -> false
 		end
 
-let create_affection_checker () =
-	let modified_locals = Hashtbl.create 0 in
-	let rec might_be_affected e =
-		let rec loop e = match e.eexpr with
-			| TConst _ | TFunction _ | TTypeExpr _ -> ()
-			| TLocal v when has_var_flag v VCaptured -> raise Exit
-			| TLocal v when Hashtbl.mem modified_locals v.v_id -> raise Exit
-			| TField(e1,fa) when not (is_read_only_field_access e1 fa) -> raise Exit
-			| TCall _ | TNew _ -> raise Exit
-			| _ -> Type.iter loop e
-		in
+let create_affection_checker ?(modified_locals=Hashtbl.create 0) () =
+	let rec loop e = match e.eexpr with
+		| TConst _ | TFunction _ | TTypeExpr _ -> ()
+		| TLocal v when has_var_flag v VCaptured -> raise Exit
+		| TLocal v when Hashtbl.mem modified_locals v.v_id -> raise Exit
+		| TField(e1,fa) when not (is_read_only_field_access e1 fa) -> raise Exit
+		| TCall _ | TNew _ -> raise Exit
+		| _ -> Type.iter loop e
+	in
+	let might_be_affected e =
 		try
 			loop e;
 			false
