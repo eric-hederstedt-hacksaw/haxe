@@ -50,6 +50,7 @@ type ctx = {
 	buf : Rbuffer.t;
 	mutable chan : out_channel option;
 	packages : (string list,unit) Hashtbl.t;
+	paths : (path * string) option array;
 	smap : sourcemap option;
 	js_modern : bool;
 	js_flatten : bool;
@@ -88,7 +89,16 @@ let process_expose meta f_default f =
 
 let dot_path = s_type_path
 
-let s_path ctx = if ctx.js_flatten then Path.flat_path else dot_path
+(* Cache the spelling of the path, not the declaration: @:native and
+   abstract implementations can change which path is used. *)
+let s_path ctx ((_,name) as path) =
+	let i = Hashtbl.hash name land (Array.length ctx.paths - 1) in
+	match ctx.paths.(i) with
+	| Some (p,s) when p == path -> s
+	| _ ->
+		let s = if ctx.js_flatten then Path.flat_path path else dot_path path in
+		ctx.paths.(i) <- Some (path,s);
+		s
 
 module Keywords = Hashtbl.Make(struct
 	type t = string
@@ -1935,6 +1945,7 @@ let alloc_ctx com es_version =
 		buf = Rbuffer.create 16000;
 		chan = None;
 		packages = Hashtbl.create 0;
+		paths = Array.make 256 None;
 		smap = smap;
 		js_modern = not (Common.defined com Define.JsClassic);
 		js_flatten = not (Common.defined com Define.JsUnflatten);
