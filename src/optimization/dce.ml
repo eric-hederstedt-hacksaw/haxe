@@ -481,71 +481,60 @@ and is_const_string e = match e.eexpr with
 	| _ -> false
 
 and expr_field dce e fa is_call_expr =
-	let do_default = fun () ->
-		let n = field_name fa in
-			(match fa with
-			| FAnon cf ->
-				if Meta.has Meta.Optional cf.cf_meta then begin
-					check_and_add_feature dce "anon_optional_read";
-					check_and_add_feature dce ("anon_optional_read." ^ n);
-				end else begin
-					check_and_add_feature dce "anon_read";
-					check_and_add_feature dce ("anon_read." ^ n);
-				end
-			| FDynamic _ ->
-				check_and_add_feature dce "dynamic_read";
-				check_and_add_feature dce ("dynamic_read." ^ n);
-			| FClosure _ ->
-				check_and_add_feature dce "closure_read";
-				check_and_add_feature dce ("closure_read." ^ n);
-			| _ -> ());
-			begin match follow e.etype, fa with
-				| TInst(c,_), _
-				| _, FClosure (Some (c, _), _) ->
-					mark_class dce c;
-					field dce c n false;
-				| TAnon a, _ ->
-					(match !(a.a_status) with
-					| Statics c ->
-						mark_class dce c;
-						field dce c n true;
-					| _ -> ())
-
-
-				| _ -> ()
-			end
-	in
-	let mark_instance_field_access c cf =
-		if (not is_call_expr && dce.com.platform = Python) then begin
-			if c.cl_path = ([], "Array") then begin
-				check_and_add_feature dce "closure_Array";
-				check_and_add_feature dce ("python.internal.ArrayImpl." ^ cf.cf_name);
-				check_and_add_feature dce ("python.internal.ArrayImpl")
-			end
-			else if c.cl_path = ([], "String") then begin
-				check_and_add_feature dce "closure_String";
-				check_and_add_feature dce ("python.internal.StringImpl." ^ cf.cf_name);
-				check_and_add_feature dce ("python.internal.StringImpl")
-			end
-		end;
-	in
 	begin match fa with
-		| FStatic(c,cf) ->
-			mark_class dce c;
-			mark_field dce c cf true;
-		| FInstance(c,_,cf) ->
-			(*mark_instance_field_access c cf;*)
-			mark_class dce c;
-			mark_field dce c cf false
-		| FClosure (Some(c, _), cf) ->
-		 	mark_instance_field_access c cf;
-			do_default()
-		| FClosure _ ->
-			do_default()
-		| _ ->
-			do_default()
+	| FStatic(c,cf) ->
+		mark_class dce c;
+		mark_field dce c cf true
+	| FInstance(c,_,cf) ->
+		mark_class dce c;
+		mark_field dce c cf false
+	| _ ->
+		check_field_access dce e.etype fa is_call_expr
 	end;
-	expr dce e;
+	expr dce e
+
+and check_field_access dce t fa is_call_expr =
+	(match fa with
+	| FClosure(Some(c,_),cf) when not is_call_expr && dce.com.platform = Python ->
+		if c.cl_path = ([], "Array") then begin
+			check_and_add_feature dce "closure_Array";
+			check_and_add_feature dce ("python.internal.ArrayImpl." ^ cf.cf_name);
+			check_and_add_feature dce "python.internal.ArrayImpl"
+		end else if c.cl_path = ([], "String") then begin
+			check_and_add_feature dce "closure_String";
+			check_and_add_feature dce ("python.internal.StringImpl." ^ cf.cf_name);
+			check_and_add_feature dce "python.internal.StringImpl"
+		end
+	| _ -> ());
+	let n = field_name fa in
+	(match fa with
+	| FAnon cf ->
+		if Meta.has Meta.Optional cf.cf_meta then begin
+			check_and_add_feature dce "anon_optional_read";
+			check_and_add_feature dce ("anon_optional_read." ^ n)
+		end else begin
+			check_and_add_feature dce "anon_read";
+			check_and_add_feature dce ("anon_read." ^ n)
+		end
+	| FDynamic _ ->
+		check_and_add_feature dce "dynamic_read";
+		check_and_add_feature dce ("dynamic_read." ^ n)
+	| FClosure _ ->
+		check_and_add_feature dce "closure_read";
+		check_and_add_feature dce ("closure_read." ^ n)
+	| _ -> ());
+	match follow t, fa with
+	| TInst(c,_), _
+	| _, FClosure (Some (c, _), _) ->
+		mark_class dce c;
+		field dce c n false
+	| TAnon a, _ ->
+		(match !(a.a_status) with
+		| Statics c ->
+			mark_class dce c;
+			field dce c n true
+		| _ -> ())
+	| _ -> ()
 
 and check_op dce op = match op with
 	| OpMod ->
@@ -708,6 +697,11 @@ let index_expr e =
 		| TDynamic _ | TAnon _ -> ()
 		| t -> add (DceType(t,e.epos))
 	in
+	let access receiver fa is_call = match fa with
+		| FInstance(c,_,cf) -> add (DceField(c,cf,false))
+		| FStatic(c,cf) -> add (DceField(c,cf,true))
+		| _ -> add (DceAccess(receiver.etype,fa,is_call))
+	in
 	let rec loop e = match e.eexpr with
 		| TConst _ | TLocal _ | TIdent _ | TBreak | TContinue ->
 			mark e
@@ -729,21 +723,19 @@ let index_expr e =
 			add (DceArrayRead e1.etype);
 			loop e1;
 			loop e2
-		| TField(e1,FInstance(c,_,cf)) ->
+		| TField(receiver,fa) ->
 			mark e;
-			add (DceField(c,cf,false));
-			loop e1
-		| TField(e1,FStatic(c,cf)) ->
-			mark e;
-			add (DceField(c,cf,true));
-			loop e1
-		| TCall(({eexpr = TField(receiver,((FInstance _ | FStatic _) as fa))} as ef),args) ->
+			access receiver fa false;
+			loop receiver
+		| TCall(({eexpr = TField(receiver,fa)} as ef),args) ->
 			mark e;
 			(match fa,receiver,args with
 			| FInstance(c,(_ :: _ as pl),cf),_,_ -> add (DceInstanceCall(c,pl,cf))
 			| FStatic(_,cf),{eexpr = TTypeExpr(TClassDecl c)},arg :: rest -> add (DceStaticCall(c,cf,arg,rest))
 			| _ -> ());
-			loop ef;
+			mark ef;
+			access receiver fa true;
+			loop receiver;
 			List.iter loop args
 		| TBinop(op,e1,e2) ->
 			mark e;
@@ -771,6 +763,7 @@ let mark_site dce = function
 	| DceVar(v,p) -> mark_t dce p v.v_type
 	| DceModule mt -> mark_mt dce mt; mark_directly_used_mt dce mt
 	| DceField(c,cf,stat) -> mark_class dce c; mark_field dce c cf stat
+	| DceAccess(t,fa,is_call) -> check_field_access dce t fa is_call
 	| DceInstanceCall(c,pl,cf) -> check_instance_call dce c pl cf
 	| DceStaticCall(c,cf,arg,args) -> check_static_call dce c cf arg args
 	| DceBinop(op,e1,e2) -> check_binop dce op e1 e2
