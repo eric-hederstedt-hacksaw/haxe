@@ -112,18 +112,38 @@ let decode ?(tbl=inv_chars) ch =
   IO.create_in ~read ~input ~close
 
 let str_encode ?(tbl=chars) s =
-  let ch = encode ~tbl (IO.output_bytes()) in
-  IO.nwrite_string ch s;
-  IO.close_out ch
+  if Array.length tbl <> 64 then raise Invalid_table;
+  (* Whole strings have a known output length. Encode triples directly,
+     leaving the final group unpadded just like the streaming encoder. *)
+  let len = String.length s in
+  let size = (len * 4 + 2) / 3 in
+  if size > Sys.max_string_length then failwith "Buffer.add: cannot grow buffer";
+  let out = Bytes.create size in
+  let put i bits = Bytes.set out i tbl.(bits land 63) in
+  let rec loop i j =
+    if i + 3 <= len then begin
+      let bits = (Char.code s.[i] lsl 16) lor (Char.code s.[i+1] lsl 8) lor Char.code s.[i+2] in
+      put j (bits lsr 18);
+      put (j+1) (bits lsr 12);
+      put (j+2) (bits lsr 6);
+      put (j+3) bits;
+      loop (i+3) (j+4)
+    end else if i < len then begin
+      let bits = (Char.code s.[i] lsl 8) lor (if i + 1 < len then Char.code s.[i+1] else 0) in
+      put j (bits lsr 10);
+      put (j+1) (bits lsr 4);
+      if i + 1 < len then put (j+2) (bits lsl 2)
+    end
+  in
+  loop 0 0;
+  out
 
 let str_decode ?(tbl=inv_chars) s =
   let ch = decode ~tbl (IO.input_bytes s) in
   IO.nread_string ch ((Bytes.length s * 6) / 8)
 
 let encode_string ?(tbl=chars) s =
-  let ch = encode ~tbl (IO.output_string ()) in
-  IO.nwrite_string ch s;
-  IO.close_out ch
+  Bytes.unsafe_to_string (str_encode ~tbl s)
 
 let decode_string ?(tbl=inv_chars) s =
   let ch = decode ~tbl (IO.input_string s) in

@@ -217,9 +217,7 @@ let rec is_volatile t =
 		false
 
 let bytes_serialize data =
-	let b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" in
-	let tbl = Array.init (String.length b64) (fun i -> String.get b64 i) in
-	Bytes.unsafe_to_string (Base64.str_encode ~tbl data)
+	Base64.encode_string data
 
 module Dump = struct
 	(*
