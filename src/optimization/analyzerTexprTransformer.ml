@@ -35,6 +35,13 @@ open OptimizerTexpr
 	The created graph is intact and can immediately be transformed back to an expression, or used for analysis first.
 *)
 
+(* At an ordinary root map_values would immediately raise Exit. Wrappers
+   can still contain branches, final block values or control transfers. *)
+let may_map_values e = match e.eexpr with
+	| TIf(_,_,Some _) | TSwitch _ | TTry _ | TBlock _ | TParenthesis _ | TMeta _
+	| TBreak | TContinue | TThrow _ | TReturn _ -> true
+	| _ -> false
+
 let rec func ctx bb tf t p =
 	let g = ctx.graph in
 	let create_node kind t p =
@@ -287,26 +294,20 @@ let rec func ctx bb tf t p =
 		try
 			let bb,e = loop bb e in
 			push_name v.v_name;
-			(* Blocks and parentheses are already stripped. Only prepare
-			   assignments for roots that map_values can split or terminate. *)
-			let bb = match e.eexpr with
-				| TIf _ | TSwitch _ | TTry _ | TMeta _ | TBreak | TContinue | TThrow _ | TReturn _ ->
-					let ev = mk (TLocal v) v.v_type p in
-					let was_assigned = ref false in
-					let assign e =
-						if not !was_assigned then begin
-							was_assigned := true;
-							add_texpr bb (mk (TVar(v,None)) ctx.com.basic.tvoid p);
-						end;
-						mk (TBinop(OpAssign,ev,e)) ev.etype p
-					in
-					begin try
-						block_element_plus bb (map_values assign e) (fun e -> mk (TVar(v,Some e)) ctx.com.basic.tvoid p)
-					with Exit ->
-						declare_value bb v e p
-					end
-				| _ ->
-					declare_value bb v e p
+			let bb = if may_map_values e then begin
+				let ev = mk (TLocal v) v.v_type p in
+				let was_assigned = ref false in
+				let assign e =
+					if not !was_assigned then begin
+						was_assigned := true;
+						add_texpr bb (mk (TVar(v,None)) ctx.com.basic.tvoid p);
+					end;
+					mk (TBinop(OpAssign,ev,e)) ev.etype p
+				in
+				try block_element_plus bb (map_values assign e) (fun e -> mk (TVar(v,Some e)) ctx.com.basic.tvoid p)
+				with Exit -> declare_value bb v e p
+			end else
+				declare_value bb v e p
 			in
 			pop_name();
 			bb
@@ -324,8 +325,10 @@ let rec func ctx bb tf t p =
 		in
 		bb
 	and block_element_value bb e f =
-		let e,efinal = map_values f e in
-		block_element_plus bb (e,efinal) f
+		if may_map_values e then
+			try Some (block_element_plus bb (map_values f e) f) with Exit -> None
+		else
+			None
 	and call bb e e1 el =
 		let bb = ref bb in
 		let check e t = match e.eexpr with
@@ -380,12 +383,12 @@ let rec func ctx bb tf t p =
 				mk (TBinop(OpAssign,e1,e)) e.etype e.epos
 			in
 			push_name v.v_name;
-			let bb = try
-				block_element_value bb e2 assign
-			with Exit ->
-				let bb,e2 = value bb e2 in
-				add_texpr bb {e with eexpr = TBinop(OpAssign,e1,e2)};
-				bb
+			let bb = match block_element_value bb e2 assign with
+				| Some bb -> bb
+				| None ->
+					let bb,e2 = value bb e2 in
+					add_texpr bb {e with eexpr = TBinop(OpAssign,e1,e2)};
+					bb
 			in
 			pop_name();
 			bb
@@ -553,10 +556,10 @@ let rec func ctx bb tf t p =
 			let bb = block_element bb e1 in
 			block_element bb (mk (TReturn None) t_dynamic e.epos)
 		| TReturn (Some e1) ->
-			begin try
-				let mk_return e1 = mk (TReturn (Some e1)) t_dynamic e1.epos in
-				block_element_value bb e1 mk_return
-			with Exit ->
+			let mk_return e1 = mk (TReturn (Some e1)) t_dynamic e1.epos in
+			begin match block_element_value bb e1 mk_return with
+			| Some bb -> bb
+			| None ->
 				let bb,e1 = value bb e1 in
 				add_cfg_edge bb bb_exit CFGGoto;
 				add_terminator bb (TermReturnValue(e1,e.epos))
@@ -571,12 +574,10 @@ let rec func ctx bb tf t p =
 			end;
 			add_terminator bb (TermContinue e.epos)
 		| TThrow e1 ->
-			begin try
-				let mk_throw e1 =
-					mk (TThrow e1) t_dynamic e.epos
-				in
-				block_element_value bb e1 mk_throw
-			with Exit ->
+			let mk_throw e1 = mk (TThrow e1) t_dynamic e.epos in
+			begin match block_element_value bb e1 mk_throw with
+			| Some bb -> bb
+			| None ->
 				let bb,e1 = value bb e1 in
 				begin match !b_try_stack with
 					| [] -> add_cfg_edge bb bb_exit CFGGoto
