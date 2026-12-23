@@ -606,25 +606,18 @@ module LocalDce = struct
 	open AnalyzerConfig
 
 	let rec has_side_effect e =
-		let rec loop e =
-			match e.eexpr with
-			| TConst _ | TLocal _ | TTypeExpr _ | TFunction _ | TIdent _ -> ()
-			| TCall ({ eexpr = TField(_,FStatic({ cl_path = ([],"Std") },{ cf_name = "string" })) },args) -> Type.iter loop e
-			| TCall ({eexpr = TField(_,FEnum _)},_) -> Type.iter loop e
-			| TCall ({eexpr = TConst (TString ("phi" | "fun"))},_) -> ()
-			| TCall({eexpr = TField(e1,fa)},el) when PurityState.is_pure_field_access fa -> loop e1; List.iter loop el
-			| TField(_,fa) when PurityState.is_explicitly_impure fa -> raise Exit
-			| TNew _ | TCall _ | TBinop ((OpAssignOp _ | OpAssign),_,_) | TUnop ((Increment|Decrement),_,_) -> raise Exit
-			| TReturn _ | TBreak | TContinue | TThrow _ | TCast (_,Some _) -> raise Exit
-			| TFor _ -> raise Exit
-			| TArray _ | TEnumParameter _ | TEnumIndex _ | TCast (_,None) | TBinop _ | TUnop _ | TParenthesis _ | TMeta _ | TWhile _
-			| TField _ | TIf _ | TTry _ | TSwitch _ | TArrayDecl _ | TBlock _ | TObjectDecl _ | TVar _ -> Type.iter loop e
-		in
-		try
-			loop e;
-			false
-		with Exit ->
-			true
+		match e.eexpr with
+		| TConst _ | TLocal _ | TTypeExpr _ | TFunction _ | TIdent _ -> false
+		| TCall ({ eexpr = TField(_,FStatic({ cl_path = ([],"Std") },{ cf_name = "string" })) },_)
+		| TCall ({eexpr = TField(_,FEnum _)},_) -> Type.check_expr has_side_effect e
+		| TCall ({eexpr = TConst (TString ("phi" | "fun"))},_) -> false
+		| TCall({eexpr = TField(e1,fa)},el) when PurityState.is_pure_field_access fa ->
+			has_side_effect e1 || List.exists has_side_effect el
+		| TField(e1,fa) -> PurityState.is_explicitly_impure fa || has_side_effect e1
+		| TNew _ | TCall _ | TBinop ((OpAssignOp _ | OpAssign),_,_) | TUnop ((Increment|Decrement),_,_) -> true
+		| TReturn _ | TBreak | TContinue | TThrow _ | TCast (_,Some _) | TFor _ -> true
+		| TArray _ | TEnumParameter _ | TEnumIndex _ | TCast (_,None) | TBinop _ | TUnop _ | TParenthesis _ | TMeta _ | TWhile _
+		| TIf _ | TTry _ | TSwitch _ | TArrayDecl _ | TBlock _ | TObjectDecl _ | TVar _ -> Type.check_expr has_side_effect e
 
 	let rec apply ctx =
 		let is_used v =

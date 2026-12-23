@@ -4,22 +4,18 @@ open Error
 open Globals
 
 (* tells if an expression causes side effects. This does not account for potential null accesses (fields/arrays/ops) *)
-let has_side_effect e =
-	let rec loop e =
-		match e.eexpr with
-		| TConst _ | TLocal _ | TTypeExpr _ | TFunction _ | TIdent _ -> ()
-		| TCall({eexpr = TField(e1,fa)},el) when PurityState.is_pure_field_access fa -> loop e1; List.iter loop el
-		| TNew(c,_,el) when (match c.cl_constructor with Some cf when PurityState.is_pure c cf -> true | _ -> false) -> List.iter loop el
-		| TField(_,fa) when PurityState.is_explicitly_impure fa -> raise Exit
-		| TNew _ | TCall _ | TBinop ((OpAssignOp _ | OpAssign),_,_) | TUnop ((Increment|Decrement),_,_) -> raise Exit
-		| TReturn _ | TBreak | TContinue | TThrow _ | TCast (_,Some _) -> raise Exit
-		| TArray _ | TEnumParameter _ | TEnumIndex _ | TCast (_,None) | TBinop _ | TUnop _ | TParenthesis _ | TMeta _ | TWhile _ | TFor _
-		| TField _ | TIf _ | TTry _ | TSwitch _ | TArrayDecl _ | TBlock _ | TObjectDecl _ | TVar _ -> Type.iter loop e
-	in
-	try
-		loop e; false
-	with Exit ->
-		true
+let rec has_side_effect e =
+	match e.eexpr with
+	| TConst _ | TLocal _ | TTypeExpr _ | TFunction _ | TIdent _ -> false
+	| TCall({eexpr = TField(e1,fa)},el) when PurityState.is_pure_field_access fa ->
+		has_side_effect e1 || List.exists has_side_effect el
+	| TNew({cl_constructor = Some cf} as c,_,el) when PurityState.is_pure c cf ->
+		List.exists has_side_effect el
+	| TField(e1,fa) -> PurityState.is_explicitly_impure fa || has_side_effect e1
+	| TNew _ | TCall _ | TBinop ((OpAssignOp _ | OpAssign),_,_) | TUnop ((Increment|Decrement),_,_) -> true
+	| TReturn _ | TBreak | TContinue | TThrow _ | TCast (_,Some _) -> true
+	| TArray _ | TEnumParameter _ | TEnumIndex _ | TCast (_,None) | TBinop _ | TUnop _ | TParenthesis _ | TMeta _ | TWhile _ | TFor _
+	| TIf _ | TTry _ | TSwitch _ | TArrayDecl _ | TBlock _ | TObjectDecl _ | TVar _ -> Type.check_expr has_side_effect e
 
 let is_read_only_field_access e fa = match fa with
 	| FEnum _ ->
