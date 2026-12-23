@@ -116,7 +116,6 @@ extern value __real_caml_hash(value count, value limit, value seed, value v);
 extern value __real_caml_string_compare(value a, value b);
 extern value __real_caml_string_equal(value a, value b);
 extern value caml_string_compare(value a, value b);
-extern value caml_string_hash(value seed, value s);
 
 /* Most polymorphic comparisons are on integers and strings. Avoid setting
  * up the traversal stack for these. Physical equality is conclusive only
@@ -131,11 +130,41 @@ value __wrap_caml_compare(value a, value b) {
 	return __real_caml_compare(a, b);
 }
 
+/* OCaml 5.3.0's MurmurHash3 mixing (runtime/hash.c). */
+static inline uint32_t mix_word(uint32_t h, uint32_t word) {
+	word *= 0xcc9e2d51U;
+	word = (word << 15 | word >> 17) * 0x1b873593U;
+	h ^= word;
+	return (h << 13 | h >> 19) * 5 + 0xe6546b64U;
+}
+
+static value hash_string(value seed, value s) {
+	mlsize_t last = Bosize_val(s) - 1;
+	mlsize_t len = last - Byte_u(s, last);
+	uint32_t h = Int_val(seed);
+	if (len) {
+		mlsize_t i = 0;
+		uint32_t word;
+		for (; i + 4 < len; i += 4) {
+			memcpy(&word, String_val(s) + i, sizeof(word));
+			h = mix_word(h, word);
+		}
+		/* The final 1–4 bytes fit in a word-aligned string block.
+		 * Mask out any padding, even if it is nonzero. */
+		memcpy(&word, String_val(s) + i, sizeof(word));
+		h = mix_word(h, word & (UINT32_MAX >> (8 * (-len & 3))));
+	}
+	h ^= (uint32_t)len;
+	h = (h ^ (h >> 16)) * 0x85ebca6bU;
+	h = (h ^ (h >> 13)) * 0xc2b2ae35U;
+	return Val_int((h ^ (h >> 16)) & 0x3fffffffU);
+}
+
 /* The hash queue always starts with the root, even for a zero limit.
  * A positive count lets us hash a string root without building the queue. */
 value __wrap_caml_hash(value count, value limit, value seed, value v) {
 	if (Long_val(count) > 0 && Is_block(v) && Tag_val(v) == String_tag)
-		return caml_string_hash(seed, v);
+		return hash_string(seed, v);
 	return __real_caml_hash(count, limit, seed, v);
 }
 
