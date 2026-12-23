@@ -220,6 +220,8 @@ and dce_site =
 	| DceInstanceCall of tclass * tparams * tclass_field
 	| DceStaticCall of tclass * tclass_field * texpr * texpr list
 	| DceBinop of Ast.binop * texpr * texpr
+	| DceNew of tclass
+	| DceArrayRead of t
 	| DceExpr of texpr
 
 and saved_field_expr = {

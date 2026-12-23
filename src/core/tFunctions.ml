@@ -178,6 +178,9 @@ let module_extra file sign time kind policy =
 	}
 
 
+let mk_saved_expr e has_try =
+	{se_expr = e; se_has_try = has_try; se_deprecation_sites = None; se_dce_sites = None}
+
 let mk_field name ?(public = true) ?(static = false) t p name_pos = {
 	cf_name = name;
 	cf_type = t;

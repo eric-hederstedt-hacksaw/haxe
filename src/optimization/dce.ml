@@ -40,6 +40,8 @@ type dce = {
 	mutable marked_maybe_fields : tclass_field list;
 	marked_constructors : tclass array;
 	marked_core_types : metadata array;
+	track_tries : bool;
+	mutable has_try : bool;
 	mutable t_stack : t list;
 	mutable ts_stack : t list;
 	mutable features : (string,(tclass * tclass_field * bool) list) Hashtbl.t;
@@ -610,13 +612,20 @@ and check_static_call dce c cf e2 el = match cf.cf_name,c.cl_path with
 		end
 	| _ -> ()
 
+and mark_new dce c =
+	mark_class dce c;
+	mark_directly_used_class dce c;
+	field dce c "new" false
+
+and check_array_read dce = function
+	| TDynamic None -> check_and_add_feature dce "dynamic_array_read"
+	| t -> if is_array t then check_and_add_feature dce "array_read"
+
 and expr dce e =
 	mark_t dce e.epos e.etype;
 	match e.eexpr with
 	| TNew(c,pl,el) ->
-		mark_class dce c;
-		mark_directly_used_class dce c;
-		field dce c "new" false;
+		mark_new dce c;
 		List.iter dce.follow_expr el;
 		mark_params dce e.epos pl;
 	| TVar (v,e1) ->
@@ -634,6 +643,7 @@ and expr dce e =
 		mark_mt dce mt;
 		mark_directly_used_mt dce mt;
 	| TTry(e, vl) ->
+		dce.has_try <- true;
 		expr dce e;
 		List.iter (fun (v,e) ->
 			if v.v_type != t_dynamic then begin
@@ -659,12 +669,8 @@ and expr dce e =
 		check_and_add_feature dce "array_write";
 		check_and_add_feature dce "array_read";
 		expr dce e1;
-	| TArray(({etype = TDynamic None} as e1),e2) ->
-		check_and_add_feature dce "dynamic_array_read";
-		expr dce e1;
-		expr dce e2;
-	| TArray(({etype = t} as e1),e2) when is_array t ->
-		check_and_add_feature dce "array_read";
+	| TArray(e1,e2) ->
+		check_array_read dce e1.etype;
 		expr dce e1;
 		expr dce e2;
 	| TBinop(op,e1,e2) ->
@@ -712,6 +718,17 @@ let index_expr e =
 		| TTypeExpr mt ->
 			mark e;
 			add (DceModule mt)
+		| TNew(c,pl,el) ->
+			mark e;
+			add (DceNew c);
+			List.iter loop el;
+			(* Constructor type parameters are marked after the arguments. *)
+			List.iter (fun t -> add (DceType(t,e.epos))) pl
+		| TArray(e1,e2) ->
+			mark e;
+			add (DceArrayRead e1.etype);
+			loop e1;
+			loop e2
 		| TField(e1,FInstance(c,_,cf)) ->
 			mark e;
 			add (DceField(c,cf,false));
@@ -757,6 +774,8 @@ let mark_site dce = function
 	| DceInstanceCall(c,pl,cf) -> check_instance_call dce c pl cf
 	| DceStaticCall(c,cf,arg,args) -> check_static_call dce c cf arg args
 	| DceBinop(op,e1,e2) -> check_binop dce op e1 e2
+	| DceNew c -> mark_new dce c
+	| DceArrayRead t -> check_array_read dce t
 	| DceExpr e -> expr dce e
 
 let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
@@ -768,6 +787,13 @@ let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
 			Array.iter (mark_site dce) sites;
 			saved.se_dce_sites <- Some sites
 		end
+	| Some e,None when dce.track_tries ->
+		(* Offline builds skip class snapshots. Remember try-free bodies
+		   for stack insertion while marking their expressions. A nested
+		   class initializer can only cause an extra check. *)
+		dce.has_try <- false;
+		expr dce e;
+		if not dce.has_try then cf.cf_saved_expr <- Some (mk_saved_expr e false)
 	| Some e,_ -> expr dce e
 	| _ -> ()
 
@@ -950,7 +976,7 @@ let sweep dce com =
 	in
 	com.types <- loop [] (List.rev com.types)
 
-let run com main mode =
+let run ~track_tries com main mode =
 	let full = mode = DceFull in
 	let rec dce = {
 		com = com;
@@ -964,6 +990,8 @@ let run com main mode =
 		marked_maybe_fields = [];
 		marked_constructors = Array.make 1024 null_class;
 		marked_core_types = Array.make 64 [];
+		track_tries;
+		has_try = false;
 		t_stack = [];
 		ts_stack = [];
 		features = Hashtbl.create 0;

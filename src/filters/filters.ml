@@ -751,7 +751,7 @@ module ForRemap = struct
 		loop e
 end
 
-let destruction tctx detail_times main locals =
+let destruction ~save_state tctx detail_times main locals =
 	let com = tctx.com in
 	let t = filter_timer detail_times ["type 2"] in
 	(* PASS 2: type filters pre-DCE *)
@@ -772,7 +772,7 @@ let destruction tctx detail_times main locals =
 		| "no" -> DceNo
 		| _ -> failwith ("Unknown DCE mode " ^ dce_mode)
 	in
-	Dce.run com main dce_mode;
+	Dce.run ~track_tries:(not save_state) com main dce_mode;
 	t();
 	com.stage <- CDceDone;
 	(* PASS 3: type filters post-DCE *)
@@ -907,7 +907,7 @@ let save_class_state ~save_state ctx t =
 		let save_expr e =
 			has_try := false;
 			save_vars e;
-			{se_expr = e; se_has_try = !has_try; se_deprecation_sites = None; se_dce_sites = None}
+			mk_saved_expr e !has_try
 		in
 		let mk_field_restore f =
 			f.cf_saved_expr <- Option.map save_expr f.cf_expr;
@@ -1115,4 +1115,4 @@ let run ?(save_state=true) tctx main before_destruction =
 	com.callbacks#run com.callbacks#get_after_save; (* macros onGenerate etc. *)
 	t();
 	before_destruction();
-	destruction tctx detail_times main locals
+	destruction ~save_state tctx detail_times main locals
