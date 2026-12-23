@@ -496,6 +496,12 @@ let xml_name_start_char = [%sedlex.regexp? '$' | ':' | 'A'..'Z' | '_' | 'a'..'z'
 let xml_name_char = [%sedlex.regexp? xml_name_start_char | '-' | '.' | '0'..'9' | 0xB7 | 0x0300 .. 0x036F | 0x203F .. 0x2040]
 let xml_name = [%sedlex.regexp? Opt(xml_name_start_char, Star xml_name_char)]
 
+let rec comment_text s i len =
+	if i = len then i else
+	match String.unsafe_get s i with
+	| '*' | '\n' | '\r' | '\128'..'\255' -> i
+	| _ -> comment_text s (i + 1) len
+
 let rec skip_header lexbuf =
 	match%sedlex lexbuf with
 	| 0xfeff -> skip_header lexbuf
@@ -666,6 +672,16 @@ let rec token lexbuf =
 	| _ -> invalid_char lexbuf
 
 and comment lexbuf =
+	(* Copy runs of plain ASCII without marking each character. Leave line
+	   breaks, terminators and UTF-8 decoding to the lexer. *)
+	(match lexbuf with
+	| Source b ->
+		let stop = comment_text b.text b.byte b.length in
+		if stop <> b.byte then begin
+			Buffer.add_substring buf b.text b.byte (stop - b.byte);
+			b.byte <- stop
+		end
+	| Fallback _ -> ());
 	match%sedlex lexbuf with
 	| eof -> raise Exit
 	| '\n' | '\r' | "\r\n" -> newline lexbuf; store lexbuf; comment lexbuf
