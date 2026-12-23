@@ -144,24 +144,31 @@ let encode_obj l =
 		oproto = OProto proto;
 	}
 
-(* Macro API objects repeatedly use the same fields in the same order. Cache
-   the permutation produced by get_object_prototype, never the field values. *)
-let rec register_fields h = function
+(* Macro API objects repeatedly use the same fields in the same order. Use
+   lengths to select a candidate, then check every name before reusing its hash. *)
+let rec shape_key h = function
 	| [] -> h
-	| (name,_) :: l -> register_fields (h * 31 + hash name) l
+	| (name,_) :: l -> shape_key (h * 31 + String.length name) l
 
-let rec same_fields names i = function
-	| [] -> i = Array.length names
-	| (name,_) :: l -> i < Array.length names && names.(i) = name && same_fields names (i + 1) l
+let rec register_fields fields i = function
+	| [] -> i = Array.length fields
+	| (name,_) :: l when i < Array.length fields ->
+		let s,key = fields.(i) in
+		if name == s || String.equal name s then begin
+			register_hash key name;
+			register_fields fields (i + 1) l
+		end else
+			false
+	| _ -> false
 
 let create_shape ctx key l =
-	let indexed = List.mapi (fun i (name,_) -> hash name,i) l in
+	let fields = Array.of_list (List.map (fun (name,_) -> name,hash name) l) in
+	let indexed = List.init (Array.length fields) (fun i -> snd fields.(i),i) in
 	let proto,sorted = ctx.get_object_prototype ctx indexed in
-	let names = Array.of_list (List.map fst l) in
-	let slots = Array.make (Array.length names) 0 in
+	let slots = Array.make (Array.length fields) 0 in
 	List.iteri (fun slot (_,i) -> slots.(i) <- slot) sorted;
 	ctx.object_shapes.(key) <- Some {
-		shape_names = names;
+		shape_fields = fields;
 		shape_slots = slots;
 		shape_path = proto.ppath;
 		shape_name = rev_hash proto.ppath;
@@ -177,12 +184,12 @@ let rec fill_fields fields slots i = function
 let encode_obj_s l =
 	let ctx = get_ctx() in
 	let cache = ctx.object_shapes in
-	let key = register_fields 0 l land (Array.length cache - 1) in
+	let key = shape_key 0 l land (Array.length cache - 1) in
 	let proto,slots = match cache.(key) with
-		| Some shape when same_fields shape.shape_names 0 l ->
+		| Some shape when register_fields shape.shape_fields 0 l ->
 			(* Look up the current prototype and preserve reverse name registration. *)
 			begin match IntMap.find shape.shape_path ctx.instance_prototypes with
-			| proto -> ignore (hash shape.shape_name); proto,shape.shape_slots
+			| proto -> register_hash shape.shape_path shape.shape_name; proto,shape.shape_slots
 			| exception Not_found -> create_shape ctx key l
 			end
 		| _ -> create_shape ctx key l

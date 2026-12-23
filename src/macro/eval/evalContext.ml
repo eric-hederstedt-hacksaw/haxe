@@ -235,7 +235,7 @@ type exception_mode =
 	| CatchNone
 
 type object_shape = {
-	shape_names : string array;
+	shape_fields : (string * int) array;
 	shape_slots : int array;
 	shape_path : int;
 	shape_name : string;

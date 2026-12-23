@@ -35,8 +35,7 @@ let rev_hash i =
 	let slot = i land (Array.length keys - 1) in
 	if i >= 0 && keys.(slot) = i then names.(slot) else ReverseMap.find overflow i
 
-let hash f =
-	let i = Hashtbl.hash f in
+let register_hash i f =
 	let slot = i land (Array.length keys - 1) in
 	if keys.(slot) = i then begin
 		if names.(slot) != f then names.(slot) <- f
@@ -44,7 +43,11 @@ let hash f =
 		keys.(slot) <- i;
 		names.(slot) <- f
 	end else
-		ReverseMap.replace overflow i f;
+		ReverseMap.replace overflow i f
+
+let hash f =
+	let i = Hashtbl.hash f in
+	register_hash i f;
 	i
 
 let path_hash path = hash (Globals.s_type_path path)
