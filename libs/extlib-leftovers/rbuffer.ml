@@ -186,7 +186,17 @@ let add_substring b s offset len =
   safe_add_substring b s offset len
 
 let add_string b s =
-  safe_add_substring b s 0 (String.length s)
+  let pos = b.position and len = String.length s in
+  if pos >= 0 && len <= b.capacity - pos then begin
+    (* Both ranges are known. Avoid a call to memmove for short tokens. *)
+    let src = Bytes.unsafe_of_string s in
+    (match len with
+    | 1 -> Bytes.unsafe_set b.buffer pos (Bytes.unsafe_get src 0)
+    | 2 -> Bytes.set_uint16_ne b.buffer pos (Bytes.get_uint16_ne src 0)
+    | _ -> Bytes.unsafe_blit src 0 b.buffer pos len);
+    b.position <- pos + len
+  end else
+    safe_add_substring b s 0 len
 
 let add_buffer b b2 =
   if b.position > 0 then move_buffer_to_rope b;
