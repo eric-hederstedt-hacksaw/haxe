@@ -231,6 +231,7 @@ and saved_field_expr = {
 	se_has_try : bool;
 	mutable se_deprecation_sites : deprecation_site array option;
 	mutable se_dce_sites : dce_site array option;
+	se_js_hints : texpr array;
 }
 
 and tclass_field = {

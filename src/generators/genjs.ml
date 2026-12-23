@@ -1361,6 +1361,14 @@ let path_to_brackets path =
 	let parts = ExtString.String.nsplit path "." in
 	"[\"" ^ (String.concat "\"][\"" parts) ^ "\"]"
 
+external prefetch_js_field : texpr array -> unit = "haxe_prefetch_js_field" [@@noalloc]
+
+let prefetch_field cf e =
+	match cf.cf_saved_expr with
+	| Some saved when e == saved.se_expr && Array.length saved.se_js_hints <> 0 ->
+		prefetch_js_field saved.se_js_hints
+	| _ -> ()
+
 let gen_module_fields ctx m c fl =
 	List.iter (fun f ->
 		let name = module_field m f in
@@ -1375,6 +1383,7 @@ let gen_module_fields ctx m c fl =
 			| TFunction fn ->
 				ctx.id_counter <- 0;
 				print ctx "function %s" name;
+				prefetch_field f e;
 				gen_function ~keyword:"" ctx fn e.epos;
 				ctx.separator <- false;
 				newline ctx;
@@ -1402,6 +1411,7 @@ let gen_class_static_field ctx c cl_path f =
 			ctx.id_counter <- 0;
 			print ctx "%s = " path;
 			process_expose f.cf_meta (fun () -> (dot_path cl_path) ^ "." ^ f.cf_name) (fun s -> print ctx "$hx_exports%s = " (path_to_brackets s));
+			prefetch_field f e;
 			gen_value ctx e;
 			newline ctx;
 		| _ ->
@@ -1427,6 +1437,7 @@ let gen_class_field ctx c f =
 		newprop ctx;
 		print ctx "%s: " (anon_field f.cf_name);
 		ctx.id_counter <- 0;
+		prefetch_field f e;
 		gen_value ctx e;
 		ctx.separator <- false
 
@@ -1489,7 +1500,9 @@ let generate_class_es3 ctx c =
 		ctx.separator <- true
 	end else begin
 		match c.cl_constructor with
-		| Some { cf_expr = Some e } -> gen_expr ctx e
+		| Some ({ cf_expr = Some e } as cf) ->
+			prefetch_field cf e;
+			gen_expr ctx e
 		| _ -> (print ctx "function() { }"); ctx.separator <- true
 	end;
 
@@ -1598,8 +1611,9 @@ let generate_class_es6 ctx c =
 	let close_block = open_block ctx in
 
 	(match c.cl_constructor with
-	| Some { cf_expr = Some ({ eexpr = TFunction f; epos = p }) } ->
+	| Some ({ cf_expr = Some ({ eexpr = TFunction f; epos = p } as e) } as cf) ->
 		newline ctx;
+		prefetch_field cf e;
 		gen_function ~keyword:"constructor" ctx f p;
 		ctx.separator <- false
 	| _ -> ());
@@ -1611,9 +1625,10 @@ let generate_class_es6 ctx c =
 	let nonmethod_fields =
 		List.filter (fun cf ->
 			match cf.cf_kind, cf.cf_expr with
-			| Method _, Some { eexpr = TFunction f; epos = pos } ->
+			| Method _, Some ({ eexpr = TFunction f; epos = pos } as e) ->
 				check_field_name c cf;
 				newline ctx;
+				prefetch_field cf e;
 				gen_function ~keyword:(method_def_name cf) ctx f pos;
 				ctx.separator <- false;
 				false
@@ -1626,9 +1641,10 @@ let generate_class_es6 ctx c =
 	let nonmethod_statics =
 		List.filter (fun cf ->
 			match cf.cf_kind, cf.cf_expr with
-			| Method _, Some { eexpr = TFunction f; epos = pos } ->
+			| Method _, Some ({ eexpr = TFunction f; epos = pos } as e) ->
 				check_field_name c cf;
 				newline ctx;
+				prefetch_field cf e;
 				gen_function ~keyword:("static " ^ (method_def_name cf)) ctx f pos;
 				ctx.separator <- false;
 
@@ -1869,6 +1885,7 @@ let generate_static ctx (c,f,e) =
 		process_expose f.cf_meta (fun () -> (dot_path cl_path) ^ "." ^ f.cf_name) (fun s -> print ctx "$hx_exports%s = " (path_to_brackets s));
 		print ctx "%s%s = " (s_path ctx cl_path) (static_field ctx c f);
 	end;
+	prefetch_field f e;
 	gen_value ctx e;
 	newline ctx
 

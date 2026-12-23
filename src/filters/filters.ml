@@ -872,7 +872,7 @@ let update_cache_dependencies com t =
 			()
 
 (* Saves a class state so it can be restored later, e.g. after DCE or native path rewrite *)
-let save_class_state ~save_state ctx t =
+let save_class_state ~save_state ~js_buffer ctx t =
 	(* Update m_processed here. This means that nothing should add a dependency afterwards because
 	   then the module is immediately considered uncached again *)
 	(t_infos t).mt_module.m_extra.m_processed <- ctx.com.compilation_step;
@@ -891,8 +891,13 @@ let save_class_state ~save_state ctx t =
 	| TClassDecl c ->
 		let vars = ref [] in
 		let has_try = ref false in
+		let count = ref 0 in
 		let add v = vars := (v, v.v_type) :: !vars in
 		let rec save_vars e =
+			if !count < Array.length js_buffer then begin
+				js_buffer.(!count) <- e;
+				incr count
+			end;
 			match e.eexpr with
 				| TFunction fn ->
 					List.iter (fun (v, _) -> add v) fn.tf_args;
@@ -912,8 +917,10 @@ let save_class_state ~save_state ctx t =
 		in
 		let save_expr e =
 			has_try := false;
+			count := 0;
 			save_vars e;
-			mk_saved_expr e !has_try
+			let js_hints = if !count = 0 then [||] else Array.sub js_buffer 0 !count in
+			mk_saved_expr ~js_hints e !has_try
 		in
 		let mk_field_restore f =
 			f.cf_saved_expr <- Option.map save_expr f.cf_expr;
@@ -949,6 +956,7 @@ let save_class_state ~save_state ctx t =
 		   Both the lists and their persistent indexes can be reused on later requests. *)
 		let field_map = lazy (mk_pmap fields) and static_map = lazy (mk_pmap statics) in
 		let init = c.cl_init in
+		count := Array.length js_buffer;
 		Option.may save_vars init;
 		c.cl_restore <- (fun() ->
 			c.cl_super <- sup;
@@ -1111,9 +1119,12 @@ let run ?(save_state=true) tctx main before_destruction =
 	t();
 	com.stage <- CSaveStart;
 	let t = filter_timer detail_times ["save state"] in
+	(* Record a bounded prefix in the existing snapshot walk. JS can warm
+	   each saved body without another traversal or retaining generated nodes. *)
+	let js_buffer = if save_state && com.platform = Js then Array.make 4096 (null t_dynamic null_pos) else [||] in
 	List.iter (fun mt ->
 		update_cache_dependencies com mt;
-		save_class_state ~save_state tctx mt
+		save_class_state ~save_state ~js_buffer tctx mt
 	) new_types;
 	t();
 	com.stage <- CSaveDone;
