@@ -31,6 +31,52 @@ open Common
 	into several basic blocks when control flow expressions are encountered.
 *)
 module BasicBlock = struct
+	(* Expressions are appended during lowering or phi insertion, then
+	   revisited and rewritten in place by each graph pass. *)
+	module ExprArray = struct
+		type t = {
+			mutable data : texpr array;
+			mutable length : int;
+		}
+
+		let empty = {data = [||]; length = 0}
+
+		(* A young initializer forces a minor collection when growing a large
+		   array. Don't retain a replaced expression in the spare slots either. *)
+		let unused = {eexpr = TConst TNull; etype = t_dynamic; epos = null_pos}
+
+		let grow a i =
+			assert (a != empty);
+			if i = Sys.max_array_length then raise (DynArray.Invalid_arg (i + 1,"changelen","newlen"));
+			let data = Array.make (min (2 * i) Sys.max_array_length) unused in
+			Array.blit a.data 0 data 0 i;
+			a.data <- data
+
+		let add a e =
+			let i = a.length in
+			if i = Array.length a.data then grow a i;
+			a.data.(i) <- e;
+			a.length <- i + 1
+
+		let get a i =
+			if i < 0 || i >= a.length then raise (DynArray.Invalid_arg (i,"get","index"));
+			a.data.(i)
+
+		let iter f a =
+			for i = 0 to a.length - 1 do f a.data.(i) done
+
+		let map_in_place f a =
+			for i = 0 to a.length - 1 do a.data.(i) <- f a.data.(i) done
+
+		let mapi_in_place f a =
+			for i = 0 to a.length - 1 do a.data.(i) <- f i a.data.(i) done
+
+		let to_list a =
+			let l = ref [] in
+			for i = a.length - 1 downto 0 do l := a.data.(i) :: !l done;
+			!l
+	end
+
 	type block_kind =
 		| BKRoot                    (* The unique root block of the graph *)
 		| BKNormal                  (* A normal block *)
@@ -96,8 +142,8 @@ module BasicBlock = struct
 		mutable bb_closed : bool;             (* Whether or not the block has been closed *)
 		mutable bb_flags : int;
 		(* elements *)
-		mutable bb_el : texpr DynArray.t;     (* The block expressions *)
-		mutable bb_phi : texpr DynArray.t;    (* SSA-phi expressions *)
+		mutable bb_el : ExprArray.t;          (* The block expressions *)
+		mutable bb_phi : ExprArray.t;         (* SSA-phi expressions *)
 		mutable bb_phi_visit : int;           (* Last variable index considered for phi insertion *)
 		mutable bb_terminator : terminator_kind;
 		(* relations *)
@@ -157,21 +203,21 @@ module BasicBlock = struct
 
 	(* Most blocks have no phis and many consist only of a terminator.
 	   Keep the empty array read-only; only these two functions append. *)
-	let empty_exprs : texpr DynArray.t = DynArray.create()
-
 	let add_texpr bb e =
-		if bb.bb_el == empty_exprs then bb.bb_el <- DynArray.make 4;
-		DynArray.add bb.bb_el e
+		let open ExprArray in
+		if bb.bb_el == empty then bb.bb_el <- {data = [|e;unused;unused;unused|]; length = 1}
+		else add bb.bb_el e
 
 	let add_phi_expr bb e =
-		if bb.bb_phi == empty_exprs then bb.bb_phi <- DynArray.make 2;
-		DynArray.add bb.bb_phi e
+		let open ExprArray in
+		if bb.bb_phi == empty then bb.bb_phi <- {data = [|e;unused|]; length = 1}
+		else add bb.bb_phi e
 
 	let get_texpr bb luk = match luk with
 		| LUPhi i ->
-			DynArray.get bb.bb_phi i
+			ExprArray.get bb.bb_phi i
 		| LUEl i ->
-			DynArray.get bb.bb_el i
+			ExprArray.get bb.bb_el i
 		| LUTerm -> match bb.bb_terminator with
 			| TermCondBranch e1
 			| TermReturnValue(e1,_)
@@ -205,8 +251,8 @@ module BasicBlock = struct
 			bb_pos = null_pos;
 			bb_closed = false;
 			bb_flags = 0;
-			bb_el = empty_exprs;
-			bb_phi = empty_exprs;
+			bb_el = ExprArray.empty;
+			bb_phi = ExprArray.empty;
 			bb_phi_visit = -1;
 			bb_terminator = TermNone;
 			bb_outgoing = [];
@@ -542,7 +588,7 @@ module Graph = struct
 			| _ ->
 				()
 			in
-			DynArray.iter infer bb.bb_el;
+			ExprArray.iter infer bb.bb_el;
 			terminator_iter infer bb.bb_terminator;
 		)
 

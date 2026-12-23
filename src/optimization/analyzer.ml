@@ -102,7 +102,7 @@ module Ssa = struct
 
 	let update_phi g edge =
 		let bb = edge.cfg_to in
-		if DynArray.length bb.bb_phi = 0 then () else
+		if bb.bb_phi.length = 0 then () else
 		let rec loop i e =
 			match e.eexpr with
 			| TBinop(OpAssign,({eexpr = TLocal v0} as e1), ({eexpr = TCall({eexpr = TConst (TString "phi")} as ephi,el)} as ecall)) ->
@@ -124,7 +124,7 @@ module Ssa = struct
 			| _ ->
 				Type.map_expr (loop i) e
 		in
-		dynarray_mapi loop bb.bb_phi
+		ExprArray.mapi_in_place loop bb.bb_phi
 
 	let rename g =
 		let write_var v ((bb,_) as use) =
@@ -164,10 +164,10 @@ module Ssa = struct
 		in
 		let update = update_phi g in
 		iter_dom_tree g (fun bb ->
-			if not (DynArray.empty bb.bb_phi) then
-				dynarray_mapi (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
-			if not (DynArray.empty bb.bb_el) then
-				dynarray_mapi (fun i e -> rename_expr bb (LUEl i) e) bb.bb_el;
+			if bb.bb_phi.length <> 0 then
+				ExprArray.mapi_in_place (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
+			if bb.bb_el.length <> 0 then
+				ExprArray.mapi_in_place (fun i e -> rename_expr bb (LUEl i) e) bb.bb_el;
 			bb.bb_terminator <- terminator_map (rename_expr bb LUTerm) bb.bb_terminator;
 			List.iter update bb.bb_outgoing
 		)
@@ -298,8 +298,8 @@ module ConstPropagation = struct
 				false
 		in
 		let visit_expressions bb =
-			for i = 0 to DynArray.length bb.bb_el - 1 do
-				ignore (visit_expression bb false (DynArray.get bb.bb_el i))
+			for i = 0 to bb.bb_el.length - 1 do
+				ignore (visit_expression bb false bb.bb_el.data.(i))
 			done;
 			match bb.bb_terminator with
 			| TermCondBranch e1 ->
@@ -311,8 +311,8 @@ module ConstPropagation = struct
 				false
 		in
 		let visit_phis bb =
-			for i = 0 to DynArray.length bb.bb_phi - 1 do
-				let e = DynArray.get bb.bb_phi i in
+			for i = 0 to bb.bb_phi.length - 1 do
+				let e = bb.bb_phi.data.(i) in
 				match e.eexpr with
 					| TBinop(OpAssign,{eexpr = TLocal v},{eexpr = TCall({eexpr = TConst (TString "phi")},el)}) ->
 						set_lattice_cell v (visit_phi bb el)
@@ -468,7 +468,7 @@ module ConstPropagation = struct
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
 			if not (has_block_flag bb FlagExecutable) then bb.bb_dominator <- ctx.graph.Graph.g_unreachable;
-			dynarray_map commit bb.bb_el;
+			ExprArray.map_in_place commit bb.bb_el;
 			bb.bb_terminator <- terminator_map commit bb.bb_terminator;
 		)
 
@@ -537,8 +537,8 @@ module CopyPropagation = struct
 						List.iter mark_use (Table.get g.g_var_infos i).vi_ssa_edges
 				| _ -> ()
 			in
-			DynArray.iter visit bb.bb_phi;
-			DynArray.iter visit bb.bb_el;
+			ExprArray.iter visit bb.bb_phi;
+			ExprArray.iter visit bb.bb_el;
 			terminator_iter visit bb.bb_terminator
 		);
 		!has_uses
@@ -576,7 +576,7 @@ module CopyPropagation = struct
 				| _ ->
 					Type.map_expr commit e
 			in
-			dynarray_map commit bb.bb_el;
+			ExprArray.map_in_place commit bb.bb_el;
 			bb.bb_terminator <- terminator_map commit bb.bb_terminator
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
@@ -662,8 +662,8 @@ module LocalDce = struct
 		in
 		let rec mark bb =
 			add_block_flag bb FlagDce;
-			DynArray.iter expr bb.bb_el;
-			DynArray.iter expr bb.bb_phi;
+			ExprArray.iter expr bb.bb_el;
+			ExprArray.iter expr bb.bb_phi;
 			terminator_iter expr bb.bb_terminator;
 			List.iter (fun edge ->
 				if not (has_edge_flag edge FlagDce) then begin
@@ -687,7 +687,7 @@ module LocalDce = struct
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
 			if has_block_flag bb FlagDce then begin
-				dynarray_map sweep bb.bb_el;
+				ExprArray.map_in_place sweep bb.bb_el;
 				bb.bb_terminator <- terminator_map sweep bb.bb_terminator;
 			end
 		)
@@ -706,11 +706,16 @@ module Debug = struct
 
 	let s_var v = Printf.sprintf "%s<%i>" v.v_name v.v_id
 
+	let s_exprs (a : ExprArray.t) =
+		if a.length = 0 then "" else
+		let lines = Array.init a.length (fun i -> s_expr_pretty a.data.(i)) in
+		"\n" ^ String.concat "\n" (Array.to_list lines)
+
 	let dot_debug_node g ch nil bb =
 		let s = Printf.sprintf "(%i)" bb.bb_id in
 		let s = List.fold_left (fun s ni -> s ^ match ni with
-			| NIExpr -> if DynArray.length bb.bb_el = 0 then "" else "\n" ^  String.concat "\n" (DynArray.to_list (DynArray.map s_expr_pretty bb.bb_el))
-			| NIPhi -> if DynArray.length bb.bb_phi = 0 then "" else "\n" ^ String.concat "\n" (DynArray.to_list (DynArray.map (fun e -> s_expr_pretty e) bb.bb_phi))
+			| NIExpr -> s_exprs bb.bb_el
+			| NIPhi -> s_exprs bb.bb_phi
 			| NIVars -> if bb.bb_var_writes = [] then "" else "\n" ^ String.concat ", " (List.map (fun v -> s_var v) bb.bb_var_writes)
 			| NILoopGroups -> if bb.bb_loop_groups = [] then "" else "\nLoops: " ^ (String.concat ", " (List.map string_of_int bb.bb_loop_groups))
 			| NIScopes -> if bb.bb_scopes = [] then "" else "\nScopes: " ^ (String.concat ", " (List.map string_of_int bb.bb_scopes))
@@ -791,8 +796,8 @@ module Debug = struct
 			let s_expr luk e =
 				Printf.fprintf ch "\t<tr><td port=\"%s\" align=\"left\">%s</td></tr>\n" (expr_name luk) (s_escape (htmlescape (s_expr_pretty e)))
 			in
-			DynArray.iteri (fun i e -> s_expr (LUPhi i) e) bb.bb_phi;
-			DynArray.iteri (fun i e -> s_expr (LUEl i) e) bb.bb_el;
+			List.iteri (fun i e -> s_expr (LUPhi i) e) (ExprArray.to_list bb.bb_phi);
+			List.iteri (fun i e -> s_expr (LUEl i) e) (ExprArray.to_list bb.bb_el);
 			Printf.fprintf ch "\t<tr><td port=\"out\"></td></tr>\n</table>>];\n";
 		) g.g_nodes;
 		Graph.iter_edges g (fun edge ->
@@ -890,8 +895,8 @@ module Debug = struct
 				else
 					acc
 			in
-			let _,active_nodes = DynArray.fold_left (fun (i,acc) e -> (i + 1),f (LUPhi i) acc e) (0,[]) bb.bb_phi in
-			let _,active_nodes = DynArray.fold_left (fun (i,acc) e -> (i + 1),f (LUEl i) acc e) (0,active_nodes) bb.bb_el in
+			let _,active_nodes = List.fold_left (fun (i,acc) e -> (i + 1),f (LUPhi i) acc e) (0,[]) (ExprArray.to_list bb.bb_phi) in
+			let _,active_nodes = List.fold_left (fun (i,acc) e -> (i + 1),f (LUEl i) acc e) (0,active_nodes) (ExprArray.to_list bb.bb_el) in
 			if active_nodes <> [] then begin
 				Printf.fprintf ch "subgraph cluster_%i {\n" bb.bb_id;
 				Printf.fprintf ch "label=%i;\n" bb.bb_id;

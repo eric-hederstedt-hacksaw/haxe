@@ -182,16 +182,6 @@ let type_change_ok com t1 t2 =
 				else type_iseq t1 t2
 	end
 
-let dynarray_map f d =
-	for i = 0 to DynArray.length d - 1 do
-		DynArray.unsafe_set d i (f (DynArray.unsafe_get d i))
-	done
-
-let dynarray_mapi f d =
-	for i = 0 to DynArray.length d - 1 do
-		DynArray.unsafe_set d i (f i (DynArray.unsafe_get d i))
-	done
-
 (*
 	This module rewrites some expressions to reduce the amount of special cases for subsequent analysis. After analysis
 	it restores some of these expressions back to their original form.

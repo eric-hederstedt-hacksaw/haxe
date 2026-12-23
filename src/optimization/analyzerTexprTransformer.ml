@@ -725,7 +725,7 @@ let rec block_to_texpr_el ctx bb =
 				Some bb_next,Some (mk (TSwitch(get_terminator(),List.map (fun (el,bb) -> el,block bb) bbl,Option.map block bo)) ctx.com.basic.tvoid p)
 		in
 		let bb_next,e_term = loop bb bb.bb_syntax_edge in
-		let el = DynArray.to_list bb.bb_el in
+		let el = ExprArray.to_list bb.bb_el in
 		let el = match e_term with
 			| None -> el
 			| Some e -> el @ [e]
