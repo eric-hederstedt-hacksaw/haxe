@@ -509,47 +509,12 @@ let rec skip_header lexbuf =
 	| "" | eof -> ()
 	| _ -> die "" __LOC__
 
-(* For validated sources, skip whitespace and emit unambiguous single-byte
-   tokens without entering the automaton. Keep its start and backtrack marks. *)
-let punctuation lexbuf t =
-	match lexbuf with
-	| Source b ->
-		start lexbuf;
-		b.byte <- b.byte + 1;
-		mk_tok t b.start (b.start + 1)
-	| Fallback _ -> assert false
-
-let rec token lexbuf =
-	match lexbuf with
-	| Source b when b.byte < b.length ->
-		(match String.unsafe_get b.text b.byte with
-		| ' ' | '\t' ->
-			b.byte <- b.byte + 1;
-			token lexbuf
-		| '\n' ->
-			b.byte <- b.byte + 1;
-			newline lexbuf;
-			token lexbuf
-		| ';' -> punctuation lexbuf Semicolon
-		| ':' -> punctuation lexbuf DblDot
-		| ',' -> punctuation lexbuf Comma
-		| '[' -> punctuation lexbuf BkOpen
-		| ']' -> punctuation lexbuf BkClose
-		| '{' -> punctuation lexbuf BrOpen
-		| '}' -> punctuation lexbuf BrClose
-		| '(' -> punctuation lexbuf POpen
-		| ')' -> punctuation lexbuf PClose
-		| '@' -> punctuation lexbuf At
-		| '>' -> punctuation lexbuf (Binop OpGt)
-		| _ -> read_token lexbuf)
-	| _ -> read_token lexbuf
-
-and read_token lexbuf =
+let rec read_token lexbuf =
 	match%sedlex lexbuf with
 	| eof -> mk lexbuf Eof
-	| Plus (Chars " \t") -> token lexbuf
-	| "\r\n" -> newline lexbuf; token lexbuf
-	| '\n' | '\r' -> newline lexbuf; token lexbuf
+	| Plus (Chars " \t") -> read_token lexbuf
+	| "\r\n" -> newline lexbuf; read_token lexbuf
+	| '\n' | '\r' -> newline lexbuf; read_token lexbuf
 	| "0x", Plus hex_digits, Opt integer_suffix ->
 		mk lexbuf (split_int_suffix (lexeme lexbuf))
 	| integer, Opt integer_suffix ->
@@ -853,6 +818,105 @@ and not_xml ctx depth in_open =
 		not_xml ctx depth in_open
 	| _ ->
 		die "" __LOC__
+
+type token_action =
+	| Skip
+	| Newline
+	| Emit of token
+	| Word of int * (string * token * int) list array
+	| Read
+
+let token_actions =
+	(* Use sedlex's own accepting actions for backtracking. Leading underscores
+	   can introduce either kind of identifier, so leave those to the automaton. *)
+	let word_action name =
+		let lexbuf = lexbuf_from_string name in
+		let t,_ = read_token lexbuf in
+		t,backtrack lexbuf
+	in
+	let lower = snd (word_action "x") in
+	let upper = Word (snd (word_action "X"),[||]) in
+	let longest = Hashtbl.fold (fun name _ n -> max n (String.length name)) keywords 0 in
+	let rows = Array.make_matrix 26 (longest + 1) [] in
+	Hashtbl.iter (fun name _ ->
+		let row = rows.(Char.code name.[0] - Char.code 'a') in
+		let i = String.length name in
+		let t,action = word_action name in
+		row.(i) <- (name,t,action) :: row.(i)
+	) keywords;
+	Array.init 256 (fun i ->
+		match Char.chr i with
+		| 'a'..'z' -> Word (lower,rows.(i - Char.code 'a'))
+		| 'A'..'Z' -> upper
+		| ' ' | '\t' -> Skip
+		| '\n' | '\r' -> Newline
+		| ';' -> Emit Semicolon
+		| ':' -> Emit DblDot
+		| ',' -> Emit Comma
+		| '[' -> Emit BkOpen
+		| ']' -> Emit BkClose
+		| '{' -> Emit BrOpen
+		| '}' -> Emit BrClose
+		| '(' -> Emit POpen
+		| ')' -> Emit PClose
+		| '@' -> Emit At
+		| '>' -> Emit (Binop OpGt)
+		| _ -> Read
+	)
+
+let is_word_char = Array.init 256 (fun i ->
+	match Char.chr i with
+	| 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' -> true
+	| _ -> false
+)
+
+let rec word_end text limit i =
+	if i < limit && Array.unsafe_get is_word_char (Char.code (String.unsafe_get text i)) then
+		word_end text limit (i + 1)
+	else
+		i
+
+(* The first byte and length have already been checked by the table lookup. *)
+let rec matches_keyword text start name i =
+	i = 0 || (String.unsafe_get text (start + i) = String.unsafe_get name i && matches_keyword text start name (i - 1))
+
+let rec word lexbuf text start length action = function
+	| [] ->
+		mark lexbuf action;
+		Const (Ident (String.sub text start length))
+	| (name,t,keyword_action) :: rest ->
+		if matches_keyword text start name (length - 1) then begin
+			mark lexbuf keyword_action;
+			t
+		end else
+			word lexbuf text start length action rest
+
+let rec token lexbuf =
+	match lexbuf with
+	| Source b when b.byte < b.length ->
+		let c = String.unsafe_get b.text b.byte in
+		(match Array.unsafe_get token_actions (Char.code c) with
+		| Skip ->
+			b.byte <- b.byte + 1;
+			token lexbuf
+		| Newline ->
+			b.byte <- b.byte + 1;
+			if c = '\r' && b.byte < b.length && String.unsafe_get b.text b.byte = '\n' then
+				b.byte <- b.byte + 1;
+			newline lexbuf;
+			token lexbuf
+		| Emit t ->
+			start lexbuf;
+			b.byte <- b.byte + 1;
+			mk_tok t b.start (b.start + 1)
+		| Word (action,row) ->
+			start lexbuf;
+			b.byte <- word_end b.text b.length (b.byte + 1);
+			let len = b.byte - b.start_byte in
+			let names = if len < Array.length row then row.(len) else [] in
+			mk_tok (word lexbuf b.text b.start_byte len action names) b.start (b.start + len)
+		| Read -> read_token lexbuf)
+	| _ -> read_token lexbuf
 
 let rec sharp_token lexbuf =
 	match%sedlex lexbuf with
