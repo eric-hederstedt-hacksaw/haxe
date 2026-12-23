@@ -288,7 +288,11 @@ let create_instance_prototype ctx c =
 	PrototypeBuilder.finalize pctx
 
 let get_object_prototype ctx l =
-	let l = List.sort (fun (i1,_) (i2,_) -> if i1 = i2 then 0 else if i1 < i2 then -1 else 1) l in
+	(* Objects populated at run time, notably by the JSON parser, start empty. *)
+	let l = match l with
+		| [] | [_] -> l
+		| _ -> List.sort (fun (i1,_) (i2,_) -> if i1 = i2 then 0 else if i1 < i2 then -1 else 1) l
+	in
 	let proto =
 		let name = match l with
 			| [] -> hash "eval.object.Object[]"

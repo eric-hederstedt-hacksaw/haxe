@@ -73,24 +73,18 @@ let set_object_field o name v2 =
 
 (* Turns prototypes into dictionaries if the field doesn't exist. *)
 let set_object_field_runtime o name v2 =
-	let update_dictionary d =
-		IntMap.add name v2 d
-	in
-	let make_dictionary proto =
-		IntMap.map (fun i -> o.ofields.(i)) proto.pinstance_names
-	in
 	match o.oproto with
+	| OProto proto when IntMap.is_empty proto.pinstance_names ->
+		o.oproto <- ODictionary (IntMap.singleton name v2)
 	| OProto proto ->
 		begin try
-			o.ofields.(get_instance_field_index_raise proto name) <- v2;
+			o.ofields.(get_instance_field_index_raise proto name) <- v2
 		with Not_found ->
-			let d = make_dictionary proto in
-			let d = update_dictionary d in
-			o.oproto <- ODictionary d
+			let d = IntMap.map (fun i -> o.ofields.(i)) proto.pinstance_names in
+			o.oproto <- ODictionary (IntMap.add name v2 d)
 		end
 	| ODictionary d ->
-		let d = update_dictionary d in
-		o.oproto <- ODictionary d
+		o.oproto <- ODictionary (IntMap.add name v2 d)
 
 let set_bytes_length_field v1 v2 =
 	match v1 with
