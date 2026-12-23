@@ -4,6 +4,8 @@
 #include <string.h>
 #include <caml/address_class.h>
 #include <caml/gc.h>
+#include <caml/memprof.h>
+#include <caml/runtime_events.h>
 #include <caml/shared_heap.h>
 #include <caml/sizeclasses.h>
 
@@ -88,11 +90,12 @@ struct caml_heap_state {
 
 extern value *__real_caml_shared_try_alloc(struct caml_heap_state *, mlsize_t, tag_t, reserved_t);
 
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
 /* For payloads of 1–7 words the size class is the payload size and
  * there's no fragmentation. Only pop an existing free slot. Leave the
  * last slot to the runtime, which moves the pool onto its full list. */
-value *__wrap_caml_shared_try_alloc(struct caml_heap_state *heap, mlsize_t size, tag_t tag, reserved_t reserved) {
-#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+static inline value *try_pool_slot(struct caml_heap_state *heap, mlsize_t size, tag_t tag, reserved_t reserved) {
+	(void)reserved;
 	if (size < 8) {
 		struct pool *pool = heap->avail_pools[size];
 		if (pool) {
@@ -107,8 +110,95 @@ value *__wrap_caml_shared_try_alloc(struct caml_heap_state *heap, mlsize_t size,
 			}
 		}
 	}
+	return NULL;
+}
+#endif
+
+value *__wrap_caml_shared_try_alloc(struct caml_heap_state *heap, mlsize_t size, tag_t tag, reserved_t reserved) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	value *p = try_pool_slot(heap, size, tag, reserved);
+	if (p) return p;
 #endif
 	return __real_caml_shared_try_alloc(heap, size, tag, reserved);
+}
+
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+/* OCaml 5.3.0 runtime/minor_gc.c. During a single-domain minor GC we
+ * can fuse oldify_mopup's field scan with promotion into an available
+ * slot. Keep the runtime's scan order, forwarding pointers and counters. */
+struct oldify_state {
+	value todo_list;
+	uintnat live_bytes;
+	caml_domain_state *domain;
+};
+
+static inline void promote_young(struct oldify_state *st, scanning_action scan, value v, volatile value *out) {
+	do {
+		header_t hd = atomic_load_explicit(Hp_atomic_val(v), memory_order_acquire);
+		if (!hd) {
+			*out = Field(v, 0);
+			return;
+		}
+		mlsize_t size = Wosize_hd(hd);
+		value *slot = size && Tag_hd(hd) < Forcing_tag
+			? try_pool_slot(st->domain->shared_heap, size, Tag_hd(hd), Reserved_hd(hd)) : NULL;
+		if (!slot) {
+			/* Special tags, pool transitions and allocation failure. */
+			scan(st, v, out);
+			return;
+		}
+		st->live_bytes += Bhsize_hd(hd);
+		st->domain->allocated_words += Whsize_hd(hd);
+		value first = Field(v, 0);
+		value copy = Val_hp(slot);
+		*Hp_val(v) = 0;
+		Field(v, 0) = copy;
+		*out = copy;
+		if (size > 1) {
+			__builtin_prefetch((const void *)((uintnat)v - 128));
+			__builtin_prefetch((const void *)((uintnat)v + 128));
+			Field(copy, 0) = first;
+			Field(copy, 1) = st->todo_list;
+			st->todo_list = v;
+			return;
+		}
+		/* One-word blocks have no space for a link. Follow them now. */
+		v = first;
+		out = Op_val(copy);
+	} while (Is_block_and_young(v));
+	*out = v;
+}
+
+static void promote_pending(struct oldify_state *st, scanning_action scan) {
+	while (st->todo_list) {
+		/* The original points to its copy. The copy holds the first
+		 * field and the next pending block until we scan the rest. */
+		value src = st->todo_list;
+		value dst = Field(src, 0);
+		st->todo_list = Field(dst, 1);
+		mlsize_t size = Wosize_val(dst);
+		for (mlsize_t i = 0; i < size; ++i) {
+			value v = i ? Field(src, i) : Field(dst, 0);
+			if (Is_block_and_young(v))
+				promote_young(st, scan, v, &Field(dst, i));
+			else if (i)
+				Field(dst, i) = v;
+		}
+	}
+}
+#endif
+
+extern void __real_caml_memprof_scan_roots(scanning_action, scanning_action_flags, void *, caml_domain_state *, _Bool);
+
+void __wrap_caml_memprof_scan_roots(scanning_action scan, scanning_action_flags flags, void *data, caml_domain_state *domain, _Bool weak) {
+	__real_caml_memprof_scan_roots(scan, flags, data, domain, weak);
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	/* Only the minor collector passes the young-only flag and an
+	 * oldify_state. This is its last root scan before oldify_mopup,
+	 * which still handles ephemerons. Retain normal event boundaries. */
+	if (flags == SCANNING_ONLY_YOUNG_VALUES && !weak && caml_domain_alone() && !caml_runtime_events_are_active())
+		promote_pending(data, scan);
+#endif
 }
 
 extern value __real_caml_compare(value a, value b);
