@@ -9,7 +9,15 @@ open Error
 (* Use on the first walk of a cold body, not on every recursive rewrite. *)
 external prefetch_block : texpr list -> unit = "haxe_prefetch_block" [@@noalloc]
 
-let iter f e =
+(* Keep the list callbacks out of the dispatch so the analyzer can inline
+   it in hot recursive walks. Other passes share iter and check_expr. *)
+let iter_pairs f pairs =
+	List.iter (fun (_,e) -> f e) pairs
+
+let iter_cases f cases =
+	List.iter (fun (el,e2) -> List.iter f el; f e2) cases
+
+let[@inline] iter_inline f e =
 	match e.eexpr with
 	| TConst _
 	| TLocal _
@@ -38,7 +46,7 @@ let iter f e =
 	| TBlock el ->
 		List.iter f el
 	| TObjectDecl fl ->
-		List.iter (fun (_,e) -> f e) fl
+		iter_pairs f fl
 	| TCall (e,el) ->
 		f e;
 		List.iter f el
@@ -52,20 +60,23 @@ let iter f e =
 		(match e2 with None -> () | Some e -> f e)
 	| TSwitch (e,cases,def) ->
 		f e;
-		List.iter (fun (el,e2) -> List.iter f el; f e2) cases;
+		iter_cases f cases;
 		(match def with None -> () | Some e -> f e)
 	| TTry (e,catches) ->
 		f e;
-		List.iter (fun (_,e) -> f e) catches
+		iter_pairs f catches
 	| TReturn eo ->
 		(match eo with None -> () | Some e -> f e)
 
-(**
-	Returns `true` if `predicate` is evaluated to `true` for at least one of sub-expressions.
-	Returns `false` otherwise.
-	Does not evaluate `predicate` for the `e` expression.
-*)
-let check_expr predicate e =
+let iter f e = iter_inline f e
+
+let check_pairs predicate pairs =
+	List.exists (fun (_,e) -> predicate e) pairs
+
+let check_cases predicate cases =
+	List.exists (fun (el,e2) -> List.exists predicate el || predicate e2) cases
+
+let[@inline] check_expr_inline predicate e =
 	match e.eexpr with
 		| TConst _ | TLocal _ | TBreak | TContinue | TTypeExpr _ | TIdent _ ->
 			false
@@ -77,7 +88,7 @@ let check_expr predicate e =
 		| TArrayDecl el | TNew (_,_,el) | TBlock el ->
 			List.exists predicate el
 		| TObjectDecl fl ->
-			List.exists (fun (_,e) -> predicate e) fl
+			check_pairs predicate fl
 		| TCall (e,el) ->
 			predicate e ||  List.exists predicate el
 		| TVar (_,eo) | TReturn eo ->
@@ -88,10 +99,17 @@ let check_expr predicate e =
 			predicate e || predicate e1 || (match e2 with None -> false | Some e -> predicate e)
 		| TSwitch (e,cases,def) ->
 			predicate e
-			|| List.exists (fun (el,e2) -> List.exists predicate el || predicate e2) cases
+			|| check_cases predicate cases
 			|| (match def with None -> false | Some e -> predicate e)
 		| TTry (e,catches) ->
-			predicate e || List.exists (fun (_,e) -> predicate e) catches
+			predicate e || check_pairs predicate catches
+
+(**
+	Returns `true` if `predicate` is evaluated to `true` for at least one of sub-expressions.
+	Returns `false` otherwise.
+	Does not evaluate `predicate` for the `e` expression.
+*)
+let check_expr predicate e = check_expr_inline predicate e
 
 (* Most filter passes leave most expressions unchanged. Share their nodes and
    child lists, falling back to List.map to bound recursion on long lists. *)

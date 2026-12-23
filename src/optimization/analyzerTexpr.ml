@@ -133,7 +133,7 @@ let make_value_check com =
 			kind := CheckExtern;
 			invalid ef
 		| TFunction _ -> kind := CheckExtern; false
-		| _ -> check_expr invalid e
+		| _ -> check_expr_inline invalid e
 	in
 	fun e -> match com.platform,e.eexpr with
 	| (Cs | Cpp | Java | Flash | Lua),TConst TNull -> NotValue
@@ -404,7 +404,7 @@ module InterferenceReport = struct
 				set_state_write ir;
 				loop e1
 			| _ ->
-				Type.iter loop e
+				Type.iter_inline loop e
 		in
 		loop e;
 		ir
@@ -621,7 +621,7 @@ module Fusion = struct
 						Meta.has Meta.CoreApi cl.cl_meta ||
 						PurityState.is_pure cl cf
 					)
-				| _ -> check_expr is_impure_extern e
+				| _ -> check_expr_inline is_impure_extern e
 			in
 			let is_impure_extern = kind <> SimpleValue && is_impure_extern e in
 			let has_variable_semantics = ExtType.has_variable_semantics v.v_type in
@@ -879,7 +879,7 @@ module Fusion = struct
 				   Any other use, including a nested assignment, stops the search. *)
 				let rec references e = match e.eexpr with
 					| TLocal v -> v == v1
-					| _ -> check_expr references e
+					| _ -> check_expr_inline references e
 				in
 				begin try
 					let rec loop acc el = match el with

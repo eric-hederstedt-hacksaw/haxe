@@ -15,7 +15,7 @@ let rec has_side_effect e =
 	| TNew _ | TCall _ | TBinop ((OpAssignOp _ | OpAssign),_,_) | TUnop ((Increment|Decrement),_,_) -> true
 	| TReturn _ | TBreak | TContinue | TThrow _ | TCast (_,Some _) -> true
 	| TArray _ | TEnumParameter _ | TEnumIndex _ | TCast (_,None) | TBinop _ | TUnop _ | TParenthesis _ | TMeta _ | TWhile _ | TFor _
-	| TIf _ | TTry _ | TSwitch _ | TArrayDecl _ | TBlock _ | TObjectDecl _ | TVar _ -> Type.check_expr has_side_effect e
+	| TIf _ | TTry _ | TSwitch _ | TArrayDecl _ | TBlock _ | TObjectDecl _ | TVar _ -> Type.check_expr_inline has_side_effect e
 
 let is_read_only_field_access e fa = match fa with
 	| FEnum _ ->

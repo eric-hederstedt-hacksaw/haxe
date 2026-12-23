@@ -652,7 +652,7 @@ module LocalDce = struct
 				if has_side_effect e1 || keep v then expr e1
 				else ()
 			| _ ->
-				Type.iter expr e
+				Type.iter_inline expr e
 		in
 		let rec mark bb =
 			add_block_flag bb FlagDce;
