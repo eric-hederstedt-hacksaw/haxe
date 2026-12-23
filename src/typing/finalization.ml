@@ -102,6 +102,35 @@ type state =
 	| Done
 	| NotYet
 
+module PreviousModules = Hashtbl.Make(struct
+	type t = module_def
+	let equal m1 m2 = m1 == m2
+	let hash m = m.m_id
+end)
+
+let sort_modules com (modules : (path,module_def) lookup) =
+	let cmp m1 m2 = compare m1.m_path m2.m_path in
+	let sort_all () = List.sort cmp (modules#fold (fun _ m acc -> m :: acc) []) in
+	match com.modules with
+	| [] -> sort_all ()
+	| previous ->
+		(* Macro flushes normally only add modules. Reuse the order of the
+		   immutable paths, but walk the current types and initializers below. *)
+		let known = PreviousModules.create (List.length previous) in
+		List.iter (fun m -> PreviousModules.add known m ()) previous;
+		let retained = ref 0 in
+		let added = ref [] in
+		try
+			modules#iter (fun key m ->
+				if key != m.m_path then raise Exit;
+				if PreviousModules.mem known m then incr retained
+				else added := m :: !added
+			);
+			if !retained <> PreviousModules.length known then raise Exit;
+			List.merge cmp previous (List.sort cmp !added)
+		with Exit ->
+			sort_all ()
+
 let sort_types com (modules : (path,module_def) lookup) =
 	let types = ref [] in
 	let states = Hashtbl.create 0 in
@@ -193,7 +222,7 @@ let sort_types com (modules : (path,module_def) lookup) =
 		) c.cl_statics
 
 	in
-	let sorted_modules = List.sort (fun m1 m2 -> compare m1.m_path m2.m_path) (modules#fold (fun _ m acc -> m :: acc) []) in
+	let sorted_modules = sort_modules com modules in
 	List.iter (fun m -> List.iter loop m.m_types) sorted_modules;
 	List.rev !types, sorted_modules
 
