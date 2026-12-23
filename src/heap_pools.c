@@ -64,6 +64,7 @@ void __wrap_caml_modify(volatile value *fp, value v) {
 extern value __real_caml_compare(value a, value b);
 extern value __real_caml_hash(value count, value limit, value seed, value v);
 extern value __real_caml_string_compare(value a, value b);
+extern value __real_caml_string_equal(value a, value b);
 extern value caml_string_compare(value a, value b);
 extern value caml_string_hash(value seed, value s);
 
@@ -102,4 +103,14 @@ value __wrap_caml_string_compare(value a, value b) {
 	if (x != y && (either & 0xff) && (either & 0xff00) && (either & 0xff0000))
 		return Val_int(__builtin_bswap32(x) < __builtin_bswap32(y) ? -1 : 1);
 	return __real_caml_string_compare(a, b);
+}
+
+/* Unlike ordering, caml_string_equal compares entire words, including
+ * padding. Most mismatches can be settled before reading either header. */
+value __wrap_caml_string_equal(value a, value b) {
+	if (a == b)
+		return Val_true;
+	if (Field(a, 0) != Field(b, 0))
+		return Val_false;
+	return __real_caml_string_equal(a, b);
 }
