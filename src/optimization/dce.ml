@@ -688,6 +688,9 @@ and expr dce e =
 		in
 		loop e
 	| TConst _ | TLocal _ | TIdent _ | TBreak | TContinue -> ()
+	| TBlock el ->
+		prefetch_block el;
+		List.iter dce.follow_expr el
 	| _ ->
 		Type.iter dce.follow_expr e
 

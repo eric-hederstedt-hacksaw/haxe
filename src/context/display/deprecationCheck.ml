@@ -78,6 +78,9 @@ let iter_sites class_field field cls other e =
 		| TMeta((Meta.Deprecated,_,_),e1) ->
 			other e;
 			expr e1
+		| TBlock el ->
+			prefetch_block el;
+			List.iter expr el
 		| _ ->
 			Type.iter expr e
 	in

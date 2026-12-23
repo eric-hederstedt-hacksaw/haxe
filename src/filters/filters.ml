@@ -103,6 +103,9 @@ module LocalStatic = struct
 
 	let rec has_local_static e = match e.eexpr with
 		| TVar(v,_) | TLocal v when has_var_flag v VStatic -> true
+		| TBlock el ->
+			prefetch_block el;
+			List.exists has_local_static el
 		| _ -> check_expr has_local_static e
 
 	let run ctx e =
@@ -730,6 +733,9 @@ let timer_label detailed s =
 module ForRemap = struct
 	let rec needs_remap_or_lazifier e = match e.eexpr with
 		| TFor _ | TVar({v_kind = VExtractorVariable},Some _) -> true
+		| TBlock el ->
+			prefetch_block el;
+			List.exists needs_remap_or_lazifier el
 		| _ -> check_expr needs_remap_or_lazifier e
 
 	let apply ctx e =

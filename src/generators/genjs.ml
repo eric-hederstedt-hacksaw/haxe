@@ -879,6 +879,7 @@ and gen_expr_body ctx e =
 	| TBlock el ->
 		spr ctx "{";
 		let bend = open_block ctx in
+		prefetch_block el;
 		List.iter (gen_block_element ctx) el;
 		bend();
 		newline ctx;

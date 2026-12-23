@@ -6,6 +6,9 @@ open TUnification
 open TPrinting
 open Error
 
+(* Use on the first walk of a cold body, not on every recursive rewrite. *)
+external prefetch_block : texpr list -> unit = "haxe_prefetch_block" [@@noalloc]
+
 let iter f e =
 	match e.eexpr with
 	| TConst _
