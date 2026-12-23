@@ -28,7 +28,7 @@
 	(enabled_if (= %{system}-%{architecture}-%{ocaml_version} linux-amd64-5.3.0))
 	(action (progn
 		(copy heap_pools.c heap_stubs.c)
-		(write-file heap_flags.sexp "(-cclib -Wl,--wrap=caml_plat_mem_map,--wrap=caml_modify,--wrap=caml_compare,--wrap=caml_hash)")))
+		(write-file heap_flags.sexp "(-cclib -Wl,--wrap=caml_plat_mem_map,--wrap=caml_modify,--wrap=caml_compare,--wrap=caml_hash,--wrap=caml_string_compare)")))
 )
 
 (rule

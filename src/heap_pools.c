@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <caml/address_class.h>
 
 #if defined(__GLIBC__) && defined(__GNUC__)
@@ -62,6 +63,7 @@ void __wrap_caml_modify(volatile value *fp, value v) {
 
 extern value __real_caml_compare(value a, value b);
 extern value __real_caml_hash(value count, value limit, value seed, value v);
+extern value __real_caml_string_compare(value a, value b);
 extern value caml_string_compare(value a, value b);
 extern value caml_string_hash(value seed, value s);
 
@@ -84,4 +86,20 @@ value __wrap_caml_hash(value count, value limit, value seed, value v) {
 	if (Long_val(count) > 0 && Is_block(v) && Tag_val(v) == String_tag)
 		return caml_string_hash(seed, v);
 	return __real_caml_hash(count, limit, seed, v);
+}
+
+/* Most names differ in the first four bytes. Even an empty OCaml string
+ * occupies a full word and has a terminating NUL. A zero in both prefixes
+ * before the first difference could be a terminator or an embedded NUL,
+ * so let the runtime compare lengths in that case. */
+value __wrap_caml_string_compare(value a, value b) {
+	if (a == b)
+		return Val_int(0);
+	uint32_t x, y;
+	memcpy(&x, String_val(a), sizeof(x));
+	memcpy(&y, String_val(b), sizeof(y));
+	uint32_t either = x | y;
+	if (x != y && (either & 0xff) && (either & 0xff00) && (either & 0xff0000))
+		return Val_int(__builtin_bswap32(x) < __builtin_bswap32(y) ? -1 : 1);
+	return __real_caml_string_compare(a, b);
 }
