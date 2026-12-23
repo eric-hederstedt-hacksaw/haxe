@@ -90,7 +90,15 @@ let dot_path = s_type_path
 
 let s_path ctx = if ctx.js_flatten then Path.flat_path else dot_path
 
-let kwds = Hashtbl.create 128
+module Keywords = Hashtbl.Make(struct
+	type t = string
+	let equal = String.equal
+	(* These small, fixed sets rarely share both length and initial. *)
+	let hash s = if String.length s = 0 then 0 else (String.length s lsl 5) + Char.code s.[0]
+end)
+
+let kwds = Keywords.create 512
+let is_keyword s = String.length s >= 2 && Keywords.mem kwds s
 
 let es3kwds = [
 	"abstract"; "boolean"; "break"; "byte"; "case"; "catch"; "char"; "class"; "const"; "continue";
@@ -111,16 +119,16 @@ let es5kwds = [
 ]
 
 let setup_kwds com =
-	Hashtbl.reset kwds;
+	Keywords.reset kwds;
 	let es_version = get_es_version com in
 	let lst = if es_version >= 5 then es5kwds else es3kwds in
-	List.iter (fun s -> Hashtbl.add kwds s ()) lst
+	List.iter (fun s -> Keywords.add kwds s ()) lst
 
 (* Identifiers Haxe reserves to make the JS output cleaner. These can still be used in untyped code (TLocal),
    but are escaped upon declaration. *)
 let kwds2 =
-	let h = Hashtbl.create 64 in
-	List.iter (fun s -> Hashtbl.add h s ()) [
+	let h = Keywords.create 256 in
+	List.iter (fun s -> Keywords.add h s ()) [
 		(* https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects *)
 		"Infinity"; "NaN"; "decodeURI"; "decodeURIComponent"; "encodeURI"; "encodeURIComponent";
 		"escape"; "eval"; "isFinite"; "isNaN"; "parseFloat"; "parseInt"; "undefined"; "unescape";
@@ -143,10 +151,10 @@ let valid_js_ident s =
 
 let bracket_field s = "[\"" ^ s ^ "\"]"
 let field s = if valid_js_ident s then "." ^ s else bracket_field s
-let ident s = if String.length s >= 2 && Hashtbl.mem kwds s then "$" ^ s else s
-let check_var_declaration v = if String.length v.v_name >= 3 && Hashtbl.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
+let ident s = if is_keyword s then "$" ^ s else s
+let check_var_declaration v = if String.length v.v_name >= 3 && Keywords.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
 
-let anon_field s = if Hashtbl.mem kwds s || not (valid_js_ident s) then "'" ^ s ^ "'" else s
+let anon_field s = if is_keyword s || not (valid_js_ident s) then "'" ^ s ^ "'" else s
 let static_field_name ctx c f =
 	let s = f.cf_name in
 	match s with
@@ -2083,7 +2091,7 @@ let generate com =
 
 	if nodejs then
 		(* Add node globals to pseudo-keywords, so they are not shadowed by local vars *)
-		List.iter (fun s -> Hashtbl.replace kwds2 s ()) [ "global"; "process"; "__filename"; "__dirname"; "module" ];
+		List.iter (fun s -> Keywords.replace kwds2 s ()) [ "global"; "process"; "__filename"; "__dirname"; "module" ];
 
 	if (anyExposed && ((Common.defined com Define.ShallowExpose) || not ctx.js_modern)) then (
 		print ctx "var %s = %s" (fst var_exports) (snd var_exports);

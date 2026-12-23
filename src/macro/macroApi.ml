@@ -1935,7 +1935,7 @@ let macro_api ccom get_api =
 						encode_string str
 					);
 					"isKeyword", vfun1 (fun v ->
-						vbool (Hashtbl.mem Genjs.kwds (decode_string v))
+						vbool (Genjs.is_keyword (decode_string v))
 					);
 					"hasFeature", vfun1 (fun v ->
 						vbool (Common.has_feature com (decode_string v))
