@@ -287,8 +287,44 @@ let inline_metadata e meta =
 	in
 	List.fold_left inline_meta e meta
 
+(* Most inlines bind just a few locals. Keep both IDs as they were at
+   declaration, switching to a hash table for larger bodies. *)
+module InlineLocals = struct
+	type 'a t =
+		| Empty
+		| Pair of int * int * 'a * int * 'a t
+		| Table of (int,'a) Hashtbl.t
+
+	let create () =
+		if Hashtbl.is_randomized () then Table (Hashtbl.create 0) else Empty
+
+	let rec find locals id = match locals with
+		| Empty -> raise Not_found
+		| Pair(a,b,x,_,rest) -> if id = a || id = b then x else find rest id
+		| Table h -> Hashtbl.find h id
+
+	let insert h a b x =
+		Hashtbl.add h a x;
+		Hashtbl.add h b x
+
+	let rec copy h = function
+		| Empty -> ()
+		| Pair(a,b,x,_,rest) -> copy h rest; insert h a b x
+		| Table _ -> assert false
+
+	let add locals a b x = match locals with
+		| Table h -> insert h a b x; locals
+		| Pair(_,_,_,16,_) ->
+			let h = Hashtbl.create ~random:false 32 in
+			copy h locals;
+			insert h a b x;
+			Table h
+		| Pair(_,_,_,n,_) -> Pair(a,b,x,n + 1,locals)
+		| Empty -> Pair(a,b,x,1,locals)
+end
+
 class inline_state ctx ethis params cf f p = object(self)
-	val locals = Hashtbl.create 0
+	val mutable locals = InlineLocals.create()
 	val checker = create_affection_checker()
 	val mutable _inlined_vars = []
 	val mutable _in_local_fun = false
@@ -315,20 +351,19 @@ class inline_state ctx ethis params cf f p = object(self)
 
 	method declare v =
 		try
-			Hashtbl.find locals v.v_id
+			InlineLocals.find locals v.v_id
 		with Not_found ->
 			let name = Option.default v.v_name (get_meta_string v.v_meta Meta.RealPath) in
 			let v' = alloc_var (match v.v_kind with VUser _ -> VInlined | k -> k) name v.v_type v.v_pos in
 			v'.v_extra <- v.v_extra;
 			let i = make_in_local v v' in
 			i.i_subst.v_meta <- List.filter (fun (m,_,_) -> m <> Meta.This) v.v_meta;
-			Hashtbl.add locals v.v_id i;
-			Hashtbl.add locals i.i_subst.v_id i;
+			locals <- InlineLocals.add locals v.v_id i.i_subst.v_id i;
 			i
 
 	method read v =
 		let l = try
-			Hashtbl.find locals v.v_id
+			InlineLocals.find locals v.v_id
 		with Not_found ->
 			make_in_local v v
 		in
@@ -480,7 +515,7 @@ class inline_state ctx ethis params cf f p = object(self)
 			match e.eexpr with
 			| TLocal v ->
 				begin try
-					let i = Hashtbl.find locals v.v_id in
+					let i = InlineLocals.find locals v.v_id in
 					if i.i_subst.v_id <> v.v_id then e else
 					begin match i.i_replacement with
 						| VIInline e' ->
@@ -588,7 +623,7 @@ class inline_state ctx ethis params cf f p = object(self)
 			| _ -> unify_func());
 		end;
 		let map_var map_expr map_type v =
-			begin match Hashtbl.find locals v.v_id with
+			begin match InlineLocals.find locals v.v_id with
 			| exception Not_found -> ()
 			| i ->
 				(* The original variable and its replacement share an entry,
@@ -636,7 +671,7 @@ class inline_state ctx ethis params cf f p = object(self)
 			match e.eexpr with
 			| TVar (v, Some { eexpr = TConst _ }) ->
 				(try
-					let data = Hashtbl.find locals v.v_id in
+					let data = InlineLocals.find locals v.v_id in
 					if data.i_read = 0 && data.i_called = 0 && not data.i_write then mk (TBlock []) e.etype e.epos
 					else Type.map_expr drop_unused_vars e
 				with Not_found ->
