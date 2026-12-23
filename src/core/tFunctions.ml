@@ -522,6 +522,8 @@ let try_apply_params_rec cparams params t success =
 			apply_params_stack := old_stack;
 			raise err
 
+(* Separate mutable wrappers from aliases so following a chain of bound
+   monomorphs and lazy types only needs two tag checks per step. *)
 let rec follow t =
 	match t with
 	| TMono r ->
@@ -530,6 +532,11 @@ let rec follow t =
 		| _ -> t)
 	| TLazy f ->
 		follow (lazy_type f)
+	| _ ->
+		follow_alias t
+
+and follow_alias t =
+	match t with
 	| TType (t,tl) ->
 		follow (apply_typedef t tl)
 	(* Most abstracts have no parameters. Avoid loading their path just
