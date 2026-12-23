@@ -108,44 +108,42 @@ and find_multitype_specialization_type a pl =
 	follow m
 
 and get_underlying_type ?(return_first=false) a pl =
-	let maybe_recurse t =
-		let rec loop t = match t with
-			| TMono r ->
-				(match r.tm_type with
-				| Some t -> loop t
-				| _ -> t)
-			| TLazy f ->
-				loop (lazy_type f)
-			| TAbstract({a_path=([],"Null")} as a,[t1]) ->
-				TAbstract(a,[loop t1])
-			| TType (t,tl) ->
-				loop (apply_typedef t tl)
-			| TAbstract(a,tl) when not (Meta.has Meta.CoreType a.a_meta) ->
-				if rec_stack_exists (fast_eq t) underlying_type_stack then begin
-					let pctx = print_context() in
-					let s = String.concat " -> " (List.map (fun t -> s_type pctx t) (List.rev (t :: underlying_type_stack.rec_stack))) in
-					typing_error ("Abstract chain detected: " ^ s) a.a_pos
-				end;
-				get_underlying_type a tl
-			| _ ->
-				t
-		in
-		(*
-			Even if only the first underlying type was requested
-			keep traversing to detect mutually recursive abstracts
-		*)
-		let result = rec_stack_loop underlying_type_stack (TAbstract(a,pl)) loop t in
-		if return_first then t
-		else result
-	in
-	try
-		if not (Meta.has Meta.MultiType a.a_meta) then raise Not_found;
-		find_multitype_specialization_type a pl
-	with Not_found ->
-		if Meta.has Meta.CoreType a.a_meta then
-			t_dynamic
-		else
-			maybe_recurse (apply_params a.a_params pl a.a_this)
+	if Meta.has Meta.MultiType a.a_meta then
+		try find_multitype_specialization_type a pl
+		with Not_found -> default_underlying_type return_first a pl
+	else
+		default_underlying_type return_first a pl
+
+and default_underlying_type return_first a pl =
+	if Meta.has Meta.CoreType a.a_meta then
+		t_dynamic
+	else
+		let t = apply_params a.a_params pl a.a_this in
+		match t with
+		| TInst _ | TEnum _ | TAnon _ | TFun _ | TDynamic _ -> t
+		| TAbstract _ | TType _ | TLazy _ | TMono _ ->
+			(* Even with return_first, traverse potential abstract chains to detect cycles. *)
+			let result = rec_stack_loop underlying_type_stack (TAbstract(a,pl)) follow_underlying_type t in
+			if return_first then t else result
+
+and follow_underlying_type t = match t with
+	| TMono {tm_type = Some t} ->
+		follow_underlying_type t
+	| TLazy f ->
+		follow_underlying_type (lazy_type f)
+	| TAbstract({a_path=([],"Null")} as a,[t1]) ->
+		TAbstract(a,[follow_underlying_type t1])
+	| TType (t,tl) ->
+		follow_underlying_type (apply_typedef t tl)
+	| TAbstract(a,tl) when not (Meta.has Meta.CoreType a.a_meta) ->
+		if rec_stack_exists (fast_eq t) underlying_type_stack then begin
+			let pctx = print_context() in
+			let s = String.concat " -> " (List.map (fun t -> s_type pctx t) (List.rev (t :: underlying_type_stack.rec_stack))) in
+			typing_error ("Abstract chain detected: " ^ s) a.a_pos
+		end;
+		get_underlying_type a tl
+	| _ ->
+		t
 
 and follow_with_abstracts t = match follow t with
 	| TAbstract(a,tl) when not (Meta.has Meta.CoreType a.a_meta) ->
