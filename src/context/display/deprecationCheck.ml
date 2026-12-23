@@ -56,34 +56,34 @@ let check_module_type com mt p = match mt with
 	| TEnumDecl en -> check_enum com en p
 	| _ -> ()
 
-let iter_sites visit e =
+let iter_sites class_field field cls other e =
 	let rec expr e = match e.eexpr with
 		| TConst _ | TLocal _ | TIdent _ | TContinue | TBreak ->
 			()
-		| TField(e1,FDynamic _) ->
-			expr e1
-		| TField(e1,_) ->
+		| TField(e1,fa) ->
 			expr e1;
-			visit e
+			begin match fa with
+			| FStatic(c,cf) | FInstance(c,_,cf) | FClosure(Some (c,_),cf) -> class_field c cf e.epos
+			| FAnon cf | FClosure(None,cf) -> field cf e.epos
+			| FEnum _ -> other e
+			| FDynamic _ -> ()
+			end
 		| TNew(_,_,el) ->
 			List.iter expr el;
-			visit e
+			other e
+		| TTypeExpr (TClassDecl c) | TCast(_,Some (TClassDecl c)) ->
+			cls c e.epos
 		| TTypeExpr _ | TCast(_,Some _) ->
-			visit e
+			other e
 		| TMeta((Meta.Deprecated,_,_),e1) ->
-			visit e;
+			other e;
 			expr e1
 		| _ ->
 			Type.iter expr e
 	in
 	expr e
 
-let check_site com e = match e.eexpr with
-	| TField(_,(FStatic(c,cf) | FInstance(c,_,cf) | FClosure(Some (c,_),cf))) ->
-		check_class com c e.epos;
-		check_cf com cf e.epos
-	| TField(_,(FAnon cf | FClosure(None,cf))) ->
-		check_cf com cf e.epos
+let check_other_site com e = match e.eexpr with
 	| TField(_,FEnum(en,ef)) ->
 		check_enum com en e.epos;
 		check_ef com ef e.epos
@@ -101,7 +101,20 @@ let check_site com e = match e.eexpr with
 	| _ ->
 		die "" __LOC__
 
-let run_on_expr com e = iter_sites (check_site com) e
+let check_class_field com c cf p =
+	check_class com c p;
+	check_cf com cf p
+
+let run_on_expr com e =
+	iter_sites (check_class_field com) (check_cf com) (check_class com) (check_other_site com) e
+
+(* Keep frequently checked declarations close to their use positions instead
+   of walking through the expression and field access on every reuse. *)
+let check_site com = function
+	| DSClassField(c,cf,p) -> check_class_field com c cf p
+	| DSField(cf,p) -> check_cf com cf p
+	| DSClass(c,p) -> check_class com c p
+	| DSOther e -> check_other_site com e
 
 let run_on_field dctx cf =
 	match cf.cf_expr with
@@ -113,14 +126,20 @@ let run_on_field dctx cf =
 		| Some saved when saved.se_expr == e ->
 			begin match saved.se_deprecation_sites with
 			| Some sites ->
-				List.iter (check_site dctx) sites
+				Array.iter (check_site dctx) sites
 			| None ->
-				let sites = ref [] in
-				iter_sites (fun site ->
-					sites := site :: !sites;
+				let sites = DynArray.create () in
+				let add site =
+					DynArray.add sites site;
 					check_site dctx site
-				) e;
-				saved.se_deprecation_sites <- Some (List.rev !sites)
+				in
+				iter_sites
+					(fun c cf p -> add (DSClassField(c,cf,p)))
+					(fun cf p -> add (DSField(cf,p)))
+					(fun c p -> add (DSClass(c,p)))
+					(fun e -> add (DSOther e))
+					e;
+				saved.se_deprecation_sites <- Some (DynArray.to_array sites)
 			end
 		| _ ->
 			run_on_expr dctx e

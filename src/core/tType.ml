@@ -204,10 +204,16 @@ and texpr = {
 	epos : pos;
 }
 
+and deprecation_site =
+	| DSClassField of tclass * tclass_field * pos
+	| DSField of tclass_field * pos
+	| DSClass of tclass * pos
+	| DSOther of texpr
+
 and saved_field_expr = {
 	se_expr : texpr;
 	se_has_try : bool;
-	mutable se_deprecation_sites : texpr list option;
+	mutable se_deprecation_sites : deprecation_site array option;
 }
 
 and tclass_field = {
