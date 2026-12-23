@@ -776,10 +776,19 @@ let mark_site dce = function
 	| DceArrayRead t -> check_array_read dce t
 	| DceExpr e -> expr dce e
 
+external prefetch_sites : dce_site -> dce_site -> unit = "haxe_prefetch_dce" [@@noalloc]
+
 let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
 	| Some e,Some saved when e == saved.se_expr && c.cl_module.m_extra.m_processed < dce.com.compilation_step ->
 		begin match saved.se_dce_sites with
-		| Some sites -> Array.iter (mark_site dce) sites
+		| Some sites ->
+			(* Restored sites are cold. Fetch the site first and its payload
+			   halfway through the lookahead, without resolving any types. *)
+			let n = Array.length sites in
+			for i = 0 to n - 1 do
+				if i + 12 < n then prefetch_sites sites.(i + 12) sites.(i + 6);
+				mark_site dce sites.(i)
+			done
 		| None ->
 			let sites = index_expr e in
 			Array.iter (mark_site dce) sites;

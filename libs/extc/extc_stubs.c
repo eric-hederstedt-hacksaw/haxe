@@ -573,3 +573,18 @@ CAMLprim value sys_filetime( value file ) {
 	return caml_copy_double( sbuf.st_mtime );
 #	endif
 }
+
+/* A dce_site is an ordinary variant. Its first argument is usually a
+ * type, but can also be an immediate (e.g. a binary operator). */
+CAMLprim value haxe_prefetch_dce(value site, value earlier) {
+#if defined(__GNUC__) || defined(__clang__)
+	if (Is_block(site))
+		__builtin_prefetch((const void *)Hp_val(site));
+	if (Is_block(earlier) && Wosize_val(earlier) > 0) {
+		value arg = Field(earlier, 0);
+		if (Is_block(arg))
+			__builtin_prefetch((const void *)Hp_val(arg));
+	}
+#endif
+	return Val_unit;
+}
