@@ -220,6 +220,7 @@ and dce_site =
 	| DceAccess of t * tfield_access * bool
 	| DceInstanceCall of tclass * tparams * tclass_field
 	| DceStaticCall of tclass * tclass_field * texpr * texpr list
+	| DceEquality of Ast.binop * t * t
 	| DceBinop of Ast.binop * texpr * texpr
 	| DceNew of tclass
 	| DceArrayRead of t

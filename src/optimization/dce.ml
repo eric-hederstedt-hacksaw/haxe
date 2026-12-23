@@ -546,6 +546,12 @@ and check_op dce op = match op with
 	| _ ->
 		()
 
+and check_equality dce op t1 t2 =
+	if is_dynamic t1 || is_dynamic t2 then
+		check_and_add_feature dce (if op = OpEq then "dynamic_binop_==" else "dynamic_binop_!=")
+	else if ExtType.is_type_param (follow t1) || ExtType.is_type_param (follow t2) then
+		check_and_add_feature dce (if op = OpEq then "type_param_binop_==" else "type_param_binop_!=")
+
 (* Check features before visiting either operand. Addition takes precedence
    over the more general assignment checks, including for array elements. *)
 and check_binop dce op e1 e2 = match op,e1.eexpr with
@@ -571,10 +577,7 @@ and check_binop dce op e1 e2 = match op,e1.eexpr with
 		else
 			check_anon_write dce fa
 	| (OpEq | OpNotEq),_ ->
-		if is_dynamic e1.etype || is_dynamic e2.etype then
-			check_and_add_feature dce (if op = OpEq then "dynamic_binop_==" else "dynamic_binop_!=")
-		else if ExtType.is_type_param (follow e1.etype) || ExtType.is_type_param (follow e2.etype) then
-			check_and_add_feature dce (if op = OpEq then "type_param_binop_==" else "type_param_binop_!=")
+		check_equality dce op e1.etype e2.etype
 	| _ ->
 		check_op dce op
 
@@ -740,7 +743,8 @@ let index_expr e =
 		| TBinop(op,e1,e2) ->
 			mark e;
 			(match op,e1.eexpr with
-			| (OpAdd | OpEq | OpNotEq | OpMod | OpUShr | OpAssignOp _),_
+			| (OpEq | OpNotEq),_ -> add (DceEquality(op,e1.etype,e2.etype))
+			| (OpAdd | OpMod | OpUShr | OpAssignOp _),_
 			| OpAssign,(TField(_,(FAnon _ | FDynamic _)) | TArray _) -> add (DceBinop(op,e1,e2))
 			| _ -> ());
 			loop e1;
@@ -766,6 +770,7 @@ let mark_site dce = function
 	| DceAccess(t,fa,is_call) -> check_field_access dce t fa is_call
 	| DceInstanceCall(c,pl,cf) -> check_instance_call dce c pl cf
 	| DceStaticCall(c,cf,arg,args) -> check_static_call dce c cf arg args
+	| DceEquality(op,t1,t2) -> check_equality dce op t1 t2
 	| DceBinop(op,e1,e2) -> check_binop dce op e1 e2
 	| DceNew c -> mark_new dce c
 	| DceArrayRead t -> check_array_read dce t
