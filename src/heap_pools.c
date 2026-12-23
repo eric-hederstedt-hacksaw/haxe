@@ -1,4 +1,16 @@
 #include <stddef.h>
+#include <stdlib.h>
+
+#if defined(__GLIBC__) && defined(__GNUC__)
+#include <malloc.h>
+
+/* Large OCaml blocks use malloc instead of the pools below. Grow the
+ * heap in larger steps so Linux can back it with transparent huge pages. */
+static void __attribute__((constructor)) configure_heap_growth(void) {
+	if (!getenv("GLIBC_TUNABLES") && !getenv("MALLOC_TOP_PAD_"))
+		mallopt(M_TOP_PAD, 32 * 1024 * 1024);
+}
+#endif
 
 extern void *__real_caml_plat_mem_map(size_t size, int reserve_only);
 
