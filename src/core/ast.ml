@@ -449,8 +449,8 @@ let base_class_name = snd
 let punion p p2 =
 	{
 		pfile = p.pfile;
-		pmin = min p.pmin p2.pmin;
-		pmax = max p.pmax p2.pmax;
+		pmin = if p.pmin < p2.pmin then p.pmin else p2.pmin;
+		pmax = if p.pmax > p2.pmax then p.pmax else p2.pmax;
 	}
 
 let rec punion_el el = match el with
