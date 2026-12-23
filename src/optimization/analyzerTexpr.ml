@@ -449,8 +449,8 @@ module Fusion = struct
 		mutable writes : int;
 	}
 
-	(* Fusion runs after the analyzer indices have been restored. Size the
-	   buckets from the graph, but keep counting by original variable ID. *)
+	(* Keep counting by original variable ID, even after analyzer indices
+	   have been restored. *)
 	let rec make_vars n size =
 		if size >= n then Array.make size [] else make_vars n (size * 2)
 
@@ -519,11 +519,10 @@ module Fusion = struct
 			| Cs when is_null e1.etype || is_null e2.etype -> false (* C# hates OpAssignOp on Null<T> *)
 			| _ -> true
 
-	let apply actx e =
+	let apply actx vars e =
 		let config = actx.AnalyzerTypes.config in
 		let com = actx.com in
 		let changed = ref false in
-		let vars = make_vars (AnalyzerTypes.Graph.Table.length actx.graph.g_var_infos) 8 in
 		let dec_reads v =
 			let u = usage vars v in
 			u.reads <- u.reads - 1
@@ -536,7 +535,8 @@ module Fusion = struct
 			let u = usage vars v in
 			u.reads = 0 && u.writes = 0
 		in
-		AnalyzerTypes.time_pass actx ["<-";"fusion";"infer_from_texpr"] (infer_from_texpr vars) e;
+		if !Timer.measure_times then
+			AnalyzerTypes.time_pass actx ["<-";"fusion";"infer_from_texpr"] (infer_from_texpr vars) e;
 		(* Handles block-level expressions, e.g. by removing side-effect-free ones and recursing into compound constructs like
 		   array or object declarations. The resulting element list is reversed.
 		   INFO: `el` is a reversed list of expressions in a block.

@@ -743,19 +743,29 @@ and block_to_texpr ctx bb =
 	let e = mk (TBlock el) bb.bb_type bb.bb_pos in
 	e
 
-and func ctx i =
+and func ctx vars i =
 	let bb,t,p,tf = Hashtbl.find ctx.graph.g_functions i in
 	let e = block_to_texpr ctx bb in
+	(* Count uses of the original locals as we restore them. Only a plain
+	   assignment to a local counts as a write for fusion. *)
+	let local e v write =
+		let v = get_var_origin ctx.graph v in
+		if Array.length vars <> 0 then begin
+			let u = Fusion.usage vars v in
+			if write then u.writes <- u.writes + 1 else u.reads <- u.reads + 1
+		end;
+		{e with eexpr = TLocal v}
+	in
 	let rec loop e = match e.eexpr with
 		| TLocal v ->
-			{e with eexpr = TLocal (get_var_origin ctx.graph v)}
+			local e v false
 		| TVar(v,eo) ->
 			let eo = Option.map loop eo in
 			let v' = get_var_origin ctx.graph v in
 			{e with eexpr = TVar(v',eo)}
 		| TBinop(OpAssign,e1,({eexpr = TBinop(op,e2,e3)} as e4)) when target_handles_assign_ops ctx.com e3 ->
-			let e1 = loop e1 in
-			let e2 = loop e2 in
+			let e1 = lhs e1 in
+			let e2 = if op = OpAssign then lhs e2 else loop e2 in
 			let e3 = loop e3 in
 			let is_valid_assign_op = function
 				| OpAdd | OpMult | OpDiv | OpSub | OpAnd
@@ -767,6 +777,11 @@ and func ctx i =
 			in
 			begin match e1.eexpr,e2.eexpr with
 				| TLocal v1,TLocal v2 when v1 == v2 && not (has_var_flag v1 VCaptured) && is_valid_assign_op op ->
+					(* Both rewrites retain the read but drop the plain write. *)
+					if Array.length vars <> 0 then begin
+						let u = Fusion.usage vars v1 in
+						u.writes <- u.writes - 1
+					end;
 					begin match op,e3.eexpr with
 						| (OpAdd|OpSub) as op,TConst (TInt i32) when Int32.to_int i32 = 1 && ExtType.is_numeric (Abstract.follow_with_abstracts v1.v_type) ->
 							let op = match op with
@@ -780,15 +795,22 @@ and func ctx i =
 				| _ ->
 					{e with eexpr = TBinop(OpAssign,e1,{e4 with eexpr = TBinop(op,e2,e3)})}
 			end
+		| TBinop(OpAssign,({eexpr = TLocal v} as e1),e2) ->
+			let e1 = local e1 v true in
+			{e with eexpr = TBinop(OpAssign,e1,loop e2)}
 		| TCall({eexpr = TConst (TString "fun")},[{eexpr = TConst (TInt i32)}]) ->
-			func ctx (Int32.to_int i32)
+			func ctx vars (Int32.to_int i32)
 		| TCall({eexpr = TIdent s},_) when is_really_unbound s ->
+			if Array.length vars <> 0 then Fusion.infer_from_texpr vars e;
 			e
 		| _ ->
 			Type.map_expr loop e
+	and lhs e = match e.eexpr with
+		| TLocal v -> local e v true
+		| _ -> loop e
 	in
 	let e = loop e in
 	mk (TFunction {tf with tf_expr = e}) t p
 
-let to_texpr ctx =
-	func ctx ctx.entry.bb_id
+let to_texpr vars ctx =
+	func ctx vars ctx.entry.bb_id

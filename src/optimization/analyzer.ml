@@ -957,12 +957,15 @@ module Run = struct
 		is_real_function
 
 	let back_again actx is_real_function =
-		let e = time_pass actx ["<-";"to-texpr"] AnalyzerTexprTransformer.to_texpr actx in
+		let vars = if actx.config.fusion then Fusion.make_vars (Table.length actx.graph.g_var_infos) 8 else [||] in
+		(* Keep usage inference separate when timing individual passes. *)
+		let counts = if !Timer.measure_times then [||] else vars in
+		let e = time_pass actx ["<-";"to-texpr"] (AnalyzerTexprTransformer.to_texpr counts) actx in
 		if actx.com.debug then add_debug_expr actx "after to-texpr" e;
 		Table.iter (fun vi ->
 			vi.vi_var.v_analyzer_index <- vi.vi_old_index;
 		) actx.graph.g_var_infos;
-		let e = if actx.config.fusion then time_pass actx ["<-";"fusion"] (Fusion.apply actx) e else e in
+		let e = if actx.config.fusion then time_pass actx ["<-";"fusion"] (Fusion.apply actx vars) e else e in
 		if actx.com.debug then add_debug_expr actx "after fusion" e;
 		let e = time_pass actx ["<-";"cleanup"] (Cleanup.apply actx.com) e in
 		if actx.com.debug then add_debug_expr actx "after cleanup" e;
