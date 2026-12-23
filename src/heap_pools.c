@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdlib.h>
+#include <caml/address_class.h>
 
 #if defined(__GLIBC__) && defined(__GNUC__)
 #include <malloc.h>
@@ -37,4 +38,24 @@ void *__wrap_caml_plat_mem_map(size_t size, int reserve_only) {
 	next += size;
 	left -= size;
 	return pool;
+}
+
+extern void __real_caml_modify(volatile value *fp, value v);
+
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+/* Most updates are to young objects. OCaml 5.3.0's write_barrier is a
+ * no-op there, so avoid loading the previous value and saving registers.
+ * Keep the ordering of caml_modify (runtime/memory.c, Note [MM]). */
+void __wrap_caml_modify(volatile value *fp, value v) {
+#if !defined(DEBUG) && !defined(WITH_THREAD_SANITIZER) && !defined(__SANITIZE_THREAD__) && !__has_feature(thread_sanitizer)
+	if (Is_young((value)fp)) {
+		atomic_thread_fence(memory_order_acquire);
+		atomic_store_explicit(Op_atomic_val((value)fp), v, memory_order_release);
+		return;
+	}
+#endif
+	__real_caml_modify(fp, v);
 }
