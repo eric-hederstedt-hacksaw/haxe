@@ -907,7 +907,7 @@ let save_class_state ~save_state ctx t =
 		let save_expr e =
 			has_try := false;
 			save_vars e;
-			{se_expr = e; se_has_try = !has_try; se_deprecation_sites = None}
+			{se_expr = e; se_has_try = !has_try; se_deprecation_sites = None; se_dce_sites = None}
 		in
 		let mk_field_restore f =
 			f.cf_saved_expr <- Option.map save_expr f.cf_expr;

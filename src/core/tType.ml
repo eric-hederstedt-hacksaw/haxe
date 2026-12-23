@@ -210,10 +210,19 @@ and deprecation_site =
 	| DSClass of tclass * pos
 	| DSOther of texpr
 
+and dce_site =
+	| DceType of t * pos
+	| DceVar of tvar * pos
+	| DceModule of module_type
+	| DceField of tclass * tclass_field * bool
+	| DceCall of texpr * texpr list
+	| DceExpr of texpr
+
 and saved_field_expr = {
 	se_expr : texpr;
 	se_has_try : bool;
 	mutable se_deprecation_sites : deprecation_site array option;
+	mutable se_dce_sites : dce_site array option;
 }
 
 and tclass_field = {

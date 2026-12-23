@@ -555,6 +555,27 @@ and check_op dce op = match op with
 	| _ ->
 		()
 
+(* These calls also keep toString methods. Resolve paths and names on every
+   visit, before following the callee and its arguments. *)
+and check_field_call dce ef args = match ef.eexpr,args with
+	| TField(_,FInstance({cl_path = ([],"Array")},pl,{cf_name = "join"})),_ ->
+		List.iter (to_string dce) pl
+	| TField({eexpr = TTypeExpr (TClassDecl ({cl_path = (["haxe"],"Log")} as c))},FStatic (_,{cf_name="trace"})),e2 :: el
+	| TField({eexpr = TTypeExpr (TClassDecl ({cl_path = ([],"Std")} as c))},FStatic (_,{cf_name="string"})),e2 :: el ->
+		mark_class dce c;
+		to_string dce e2.etype;
+		begin match el with
+		| [{eexpr = TObjectDecl fl}] ->
+			begin try
+				match Expr.field_assoc "customParams" fl with
+				| {eexpr = TArrayDecl el} -> List.iter (fun e -> to_string dce e.etype) el
+				| _ -> ()
+			with Not_found -> ()
+			end
+		| _ -> ()
+		end
+	| _ -> ()
+
 and expr dce e =
 	mark_t dce e.epos e.etype;
 	match e.eexpr with
@@ -597,34 +618,6 @@ and expr dce e =
 		check_feature dce ft;
 		expr dce e;
 
-	(* keep toString method of T when array<T>.join() is called *)
-	| TCall ({eexpr = TField(_, FInstance({cl_path = ([],"Array")}, pl, {cf_name="join"}))} as ef, args) ->
-		List.iter (fun e -> to_string dce e) pl;
-		expr dce ef;
-		List.iter dce.follow_expr args;
-
-	(* keep toString method when the class is argument to Std.string or haxe.Log.trace *)
-	| TCall ({eexpr = TField({eexpr = TTypeExpr (TClassDecl ({cl_path = (["haxe"],"Log")} as c))},FStatic (_,{cf_name="trace"}))} as ef, ((e2 :: el) as args))
-	| TCall ({eexpr = TField({eexpr = TTypeExpr (TClassDecl ({cl_path = ([],"Std")} as c))},FStatic (_,{cf_name="string"}))} as ef, ((e2 :: el) as args)) ->
-		mark_class dce c;
-		to_string dce e2.etype;
-		begin match el with
-			| [{eexpr = TObjectDecl fl}] ->
-				begin try
-					begin match Expr.field_assoc "customParams" fl with
-						| {eexpr = TArrayDecl el} ->
-							List.iter (fun e -> to_string dce e.etype) el
-						| _ ->
-							()
-					end
-				with Not_found ->
-					()
-				end
-			| _ ->
-				()
-		end;
-		expr dce ef;
-		List.iter dce.follow_expr args;
 	| TCall ({eexpr = TConst TSuper} as e,el) ->
 		mark_t dce e.epos e.etype;
 		List.iter dce.follow_expr el;
@@ -710,6 +703,7 @@ and expr dce e =
 		expr dce e1;
 		expr dce e2;
 	| TCall(({ eexpr = TField(ef, fa) } as e2), el ) ->
+		check_field_call dce e2 el;
 		mark_t dce e2.epos e2.etype;
 		expr_field dce ef fa true;
 		List.iter dce.follow_expr el;
@@ -726,6 +720,73 @@ and expr dce e =
 	| TConst _ | TLocal _ | TIdent _ | TBreak | TContinue -> ()
 	| _ ->
 		Type.iter dce.follow_expr e
+
+(* A restored body has an immutable traversal order. Keep the references,
+   not the results of marking: types, metadata and features are still live. *)
+let index_expr e =
+	let sites = DynArray.create () in
+	let add site = DynArray.add sites site in
+	let mark e = match e.etype with
+		| TDynamic _ | TAnon _ -> ()
+		| t -> add (DceType(t,e.epos))
+	in
+	let rec loop e = match e.eexpr with
+		| TConst _ | TLocal _ | TIdent _ | TBreak | TContinue ->
+			mark e
+		| TVar(v,eo) ->
+			mark e;
+			opt loop eo;
+			add (DceVar(v,e.epos))
+		| TTypeExpr mt ->
+			mark e;
+			add (DceModule mt)
+		| TField(e1,FInstance(c,_,cf)) ->
+			mark e;
+			add (DceField(c,cf,false));
+			loop e1
+		| TField(e1,FStatic(c,cf)) ->
+			mark e;
+			add (DceField(c,cf,true));
+			loop e1
+		| TCall(({eexpr = TField(_,(FInstance _ | FStatic _))} as ef),args) ->
+			mark e;
+			add (DceCall(ef,args));
+			loop ef;
+			List.iter loop args
+		| TBinop((OpAdd | OpEq | OpNotEq | OpMod | OpUShr | OpAssignOp _),_,_)
+		| TBinop(OpAssign,{eexpr = TField(_,(FAnon _ | FDynamic _)) | TArray _},_)
+		| TUnop((Increment | Decrement),_,{eexpr = TArray _}) ->
+			add (DceExpr e)
+		| TBlock _ | TFunction _ | TIf _ | TReturn _ | TWhile _ | TFor _ | TSwitch _
+		| TMeta _ | TParenthesis _ | TCast(_,None) | TArrayDecl _ | TUnop _ | TBinop _
+		| TEnumParameter _ | TEnumIndex _ ->
+			mark e;
+			Type.iter loop e
+		| _ ->
+			add (DceExpr e)
+	in
+	loop e;
+	DynArray.to_array sites
+
+let mark_site dce = function
+	| DceType(t,p) -> mark_t dce p t
+	| DceVar(v,p) -> mark_t dce p v.v_type
+	| DceModule mt -> mark_mt dce mt; mark_directly_used_mt dce mt
+	| DceField(c,cf,stat) -> mark_class dce c; mark_field dce c cf stat
+	| DceCall(ef,args) -> check_field_call dce ef args
+	| DceExpr e -> expr dce e
+
+let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
+	| Some e,Some saved when e == saved.se_expr && c.cl_module.m_extra.m_processed < dce.com.compilation_step ->
+		begin match saved.se_dce_sites with
+		| Some sites -> Array.iter (mark_site dce) sites
+		| None ->
+			let sites = index_expr e in
+			Array.iter (mark_site dce) sites;
+			saved.se_dce_sites <- Some sites
+		end
+	| Some e,_ -> expr dce e
+	| _ -> ()
 
 let fix_accessors com =
 	List.iter (fun mt -> match mt with
@@ -820,7 +881,7 @@ let mark dce =
 			List.iter (fun (c,cf,_) ->
 				if not (has_class_flag c CExtern) then begin
 					let pop = push_class dce c in
-					opt dce.follow_expr cf.cf_expr;
+					mark_body dce c cf;
 					List.iter (fun cf -> opt dce.follow_expr cf.cf_expr) cf.cf_overloads;
 					pop()
 				end
