@@ -574,29 +574,36 @@ CAMLprim value sys_filetime( value file ) {
 #	endif
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+/* Related expressions often occupy adjacent cache lines. On x86-64
+ * prefetch is non-faulting, even at a heap boundary. Compute the hints
+ * as integers; neither address is dereferenced. */
+static inline void prefetch_neighbors(value v, uintnat distance) {
+#ifdef __x86_64__
+	__builtin_prefetch((const void *)((uintnat)v - distance));
+	__builtin_prefetch((const void *)((uintnat)v + distance));
+#endif
+}
+
+static inline void prefetch_header(value v) {
+	__builtin_prefetch((const void *)Hp_val(v));
+	prefetch_neighbors(v, 64);
+}
+#endif
+
 /* A dce_site is an ordinary variant. Its first argument is usually a
  * type, but can also be an immediate (e.g. a binary operator). */
 CAMLprim value haxe_prefetch_dce(value site, value earlier) {
 #if defined(__GNUC__) || defined(__clang__)
 	if (Is_block(site))
-		__builtin_prefetch((const void *)Hp_val(site));
+		prefetch_header(site);
 	if (Is_block(earlier) && Wosize_val(earlier) > 0) {
 		value arg = Field(earlier, 0);
 		if (Is_block(arg))
-			__builtin_prefetch((const void *)Hp_val(arg));
+			prefetch_header(arg);
 	}
 #endif
 	return Val_unit;
-}
-
-/* Related expressions often occupy adjacent cache lines. On x86-64
- * prefetch is non-faulting, even at a heap boundary. Compute the hints
- * as integers; neither address is dereferenced. */
-static inline void prefetch_neighbors(value v) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-	__builtin_prefetch((const void *)((uintnat)v - 64));
-	__builtin_prefetch((const void *)((uintnat)v + 64));
-#endif
 }
 
 /* For a cold block, fetch the expression variants first, then their
@@ -609,14 +616,12 @@ static inline value prefetch_expr_block(value el, int positions) {
 		value stop = el;
 		for (int i = 0; i < 48 && Is_block(stop); ++i) {
 			value e = Field(stop, 0);
-			prefetch_neighbors(e);
+			prefetch_neighbors(e, 64);
 			if (positions)
 				__builtin_prefetch((const void *)Field(e, 2));
 			value node = Field(e, 0);
-			if (Is_block(node)) {
-				__builtin_prefetch((const void *)Hp_val(node));
-				prefetch_neighbors(node);
-			}
+			if (Is_block(node))
+				prefetch_header(node);
 			stop = Field(stop, 1);
 		}
 		for (; el != stop; el = Field(el, 1)) {
@@ -624,10 +629,8 @@ static inline value prefetch_expr_block(value el, int positions) {
 			if (Is_block(node)) {
 				for (mlsize_t i = 0; i < Wosize_val(node); ++i) {
 					value arg = Field(node, i);
-					if (Is_block(arg)) {
-						__builtin_prefetch((const void *)Hp_val(arg));
-						prefetch_neighbors(arg);
-					}
+					if (Is_block(arg))
+						prefetch_header(arg);
 				}
 			}
 		}
@@ -650,13 +653,15 @@ CAMLprim value haxe_prefetch_js_field(value exprs) {
 #if defined(__GNUC__) || defined(__clang__)
 	mlsize_t n = Wosize_val(exprs);
 	for (mlsize_t i = 0; i < n; ++i)
-		__builtin_prefetch((const void *)Hp_val(Field(exprs, i)));
+		prefetch_header(Field(exprs, i));
 	for (mlsize_t i = 0; i < n; ++i) {
 		value e = Field(exprs, i);
 		value node = Field(e, 0);
-		if (Is_block(node))
-			__builtin_prefetch((const void *)Hp_val(node));
-		__builtin_prefetch((const void *)Hp_val(Field(e, 2)));
+		if (Is_block(node)) {
+			prefetch_header(node);
+			prefetch_neighbors(node, 128);
+		}
+		prefetch_header(Field(e, 2));
 	}
 #endif
 	return Val_unit;
