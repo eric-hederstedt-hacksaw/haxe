@@ -89,11 +89,13 @@ module BasicBlock = struct
 		| BKUnreachable             (* The unique unreachable block *)
 		| BKCatch of tvar           (* A catch block *)
 
-	(* Each pass marks both the edges it follows and the blocks it reaches. *)
+	(* The first three passes mark both edges and blocks. *)
 	type flag =
 		| FlagExecutable
 		| FlagDce
 		| FlagCopyPropagation
+		| FlagRenamed
+		| FlagClosed
 
 	type cfg_edge_kind =
 		| CFGGoto                (* An unconditional branch *)
@@ -139,7 +141,6 @@ module BasicBlock = struct
 		bb_type : Type.t;                     (* The block type *)
 		bb_pos : pos;                         (* The block position *)
 		bb_kind : block_kind;                 (* The block kind *)
-		mutable bb_closed : bool;             (* Whether or not the block has been closed *)
 		mutable bb_flags : int;
 		(* elements *)
 		mutable bb_el : ExprArray.t;          (* The block expressions *)
@@ -151,7 +152,8 @@ module BasicBlock = struct
 		mutable bb_incoming : cfg_edge list;  (* Incoming edges *)
 		mutable bb_dfs : int;                 (* DFS index during dominator inference, -1 if unvisited *)
 		mutable bb_dominator : t;             (* The block's dominator *)
-		mutable bb_dominated : t list;        (* The dominated blocks *)
+		mutable bb_dom_next : t;              (* Next block in dominator tree preorder *)
+		mutable bb_dom_end : t;               (* First block after this subtree *)
 		mutable bb_df : t list;               (* The dominance frontier *)
 		mutable bb_syntax_edge : syntax_edge; (* The syntactic edge *)
 		mutable bb_loop_groups : int list;    (* The loop groups this block belongs to *)
@@ -249,7 +251,6 @@ module BasicBlock = struct
 			bb_id = 0;
 			bb_type = t_dynamic;
 			bb_pos = null_pos;
-			bb_closed = false;
 			bb_flags = 0;
 			bb_el = ExprArray.empty;
 			bb_phi = ExprArray.empty;
@@ -259,7 +260,8 @@ module BasicBlock = struct
 			bb_incoming = [];
 			bb_dfs = -1;
 			bb_dominator = empty;
-			bb_dominated = [];
+			bb_dom_next = empty;
+			bb_dom_end = empty;
 			bb_df = [];
 			bb_syntax_edge = SENone;
 			bb_loop_groups = [];
@@ -441,16 +443,25 @@ module Graph = struct
 
 	let close_node bb =
 		if bb.bb_id > 0 then begin
-			assert(not bb.bb_closed);
-			bb.bb_closed <- true
+			assert(not (has_block_flag bb FlagClosed));
+			add_block_flag bb FlagClosed
 		end
 
 	let iter_dom_tree_from g bb f =
-		let rec loop bb =
+		let rec loop f stop bb =
 			f bb;
-			List.iter loop bb.bb_dominated
+			if bb.bb_dom_next != stop then loop f stop bb.bb_dom_next
 		in
-		loop bb
+		loop f bb.bb_dom_end bb
+
+	let iter_dom_children bb f =
+		let rec loop child =
+			if child != bb.bb_dom_end then begin
+				f child;
+				loop child.bb_dom_end
+			end
+		in
+		loop bb.bb_dom_next
 
 	let iter_dom_tree g f =
 		iter_dom_tree_from g g.g_root f
@@ -506,7 +517,8 @@ module Graph = struct
 		let nodes = Table.create () in
 		let get_info bb = Table.get nodes bb.bb_dfs in
 		let rec loop parent bb =
-			bb.bb_dominated <- [];
+			if bb.bb_dom_next != bb.bb_dom_end then
+				bb.bb_dom_next <- bb.bb_dom_end;
 			bb.bb_dfs <- Table.length nodes;
 			let label = if parent == g.g_root then bb else parent in
 			Table.add nodes {bb; idom = bb; label};
@@ -550,7 +562,12 @@ module Graph = struct
 			let bb' = bbi.idom in
 			if bb != bb' then begin
 				bb.bb_dominator <- bb';
-				bb'.bb_dominated <- bb :: bb'.bb_dominated
+				(* Dominators come first in DFS order. Insert each block as
+				   the first child, so its subtree ends at the old successor
+				   and later passes can walk preorder in constant stack space. *)
+				bb.bb_dom_end <- bb'.bb_dom_next;
+				bb.bb_dom_next <- bb'.bb_dom_next;
+				bb'.bb_dom_next <- bb
 			end
 		) nodes
 

@@ -738,7 +738,7 @@ let rec block_to_texpr_el ctx bb =
 	end
 
 and block_to_texpr ctx bb =
-	assert(bb.bb_closed);
+	assert(has_block_flag bb FlagClosed);
 	let el = block_to_texpr_el ctx bb in
 	let e = mk (TBlock el) bb.bb_type bb.bb_pos in
 	e

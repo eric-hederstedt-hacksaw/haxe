@@ -80,17 +80,17 @@ module Ssa = struct
 				insert_phis i vi vi.vi_writes
 		) ctx.graph.g_var_infos
 
-	let rec dominates bb_dom bb =
-		bb_dom == bb || bb.bb_dominator == bb_dom || (bb.bb_dominator != bb && dominates bb_dom bb.bb_dominator)
-
-	(* Each reaching definition is an SSA variable created at its sole write. *)
-	let rec reaching_def bb = function
-		| Some r when not (dominates r.vi_bb_declare bb) -> reaching_def bb r.vi_reaching_def
+	(* Definitions are created in preorder. An earlier definition dominates
+	   the current block until we enter the first block after its subtree.
+	   Phi inputs are read while visiting their predecessor, too. *)
+	let rec reaching_def = function
+		| Some r when has_block_flag r.vi_bb_declare.bb_dom_end FlagRenamed ->
+			reaching_def r.vi_reaching_def
 		| current -> current
 
-	let read_var g v bb use =
+	let read_var g v use =
 		let vi = get_var_info g v in
-		let def = reaching_def bb vi.vi_reaching_def in
+		let def = reaching_def vi.vi_reaching_def in
 		if def != vi.vi_reaching_def then vi.vi_reaching_def <- def;
 		match def with
 		| Some r ->
@@ -113,7 +113,7 @@ module Ssa = struct
 						e
 					else match e.eexpr with
 					| TLocal v ->
-						let v' = read_var g v bb_pred use in
+						let v' = read_var g v use in
 						{e with eexpr = TLocal v'}
 					| _ ->
 						die "" __LOC__
@@ -129,7 +129,7 @@ module Ssa = struct
 	let rename g =
 		let write_var v ((bb,_) as use) =
 			let vi = get_var_info g v in
-			let def = reaching_def bb vi.vi_reaching_def in
+			let def = reaching_def vi.vi_reaching_def in
 			let v' = alloc_var v.v_kind v.v_name v.v_type v.v_pos in
 			let vi' = create_var_info g bb v' in
 			v'.v_meta <- v.v_meta;
@@ -145,7 +145,7 @@ module Ssa = struct
 			let use = bb,luk in
 			let rec loop e = match e.eexpr with
 				| TLocal v ->
-					let v' = read_var g v bb use in
+					let v' = read_var g v use in
 					if v' == v then e else {e with eexpr = TLocal v'}
 				| TVar(v,Some e1) ->
 					let e1 = loop e1 in
@@ -164,6 +164,7 @@ module Ssa = struct
 		in
 		let update = update_phi g in
 		iter_dom_tree g (fun bb ->
+			add_block_flag bb FlagRenamed;
 			if bb.bb_phi.length <> 0 then
 				ExprArray.mapi_in_place (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
 			if bb.bb_el.length <> 0 then
@@ -743,6 +744,8 @@ module Debug = struct
 			| FlagExecutable -> "exe"
 			| FlagDce -> "dce"
 			| FlagCopyPropagation -> "copy"
+			| FlagRenamed -> "ssa"
+			| FlagClosed -> "closed"
 		in
 		let flags = List.filter (has_edge_flag edge) [FlagDce;FlagCopyPropagation;FlagExecutable] in
 		let label = label ^ match flags with
@@ -858,7 +861,7 @@ module Debug = struct
 		let ch,f = start_graph "-dom.dot" in
 		List.iter (fun bb ->
 			dot_debug_node g ch [NIVars] bb;
-			List.iter (fun bb' -> Printf.fprintf ch "n%i -> n%i;\n" bb.bb_id bb'.bb_id) bb.bb_dominated;
+			Graph.iter_dom_children bb (fun bb' -> Printf.fprintf ch "n%i -> n%i;\n" bb.bb_id bb'.bb_id);
 		) g.g_nodes;
 		f();
 		let ch,f = start_graph "-syntax.dot" in
