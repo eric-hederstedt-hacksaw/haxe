@@ -582,6 +582,8 @@ let apply_args ?(add_null_context=false) ctx el =
 	else
 		false,el
 
+external prefetch_js_block : texpr list -> unit = "haxe_prefetch_js_block" [@@noalloc]
+
 let rec gen_call ctx e el in_value =
 	let apply,el = apply_args ctx el in
 	match e.eexpr , el with
@@ -879,7 +881,7 @@ and gen_expr_body ctx e =
 	| TBlock el ->
 		spr ctx "{";
 		let bend = open_block ctx in
-		prefetch_block el;
+		prefetch_js_block el;
 		List.iter (gen_block_element ctx) el;
 		bend();
 		newline ctx;

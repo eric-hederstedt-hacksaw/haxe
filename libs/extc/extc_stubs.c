@@ -591,13 +591,17 @@ CAMLprim value haxe_prefetch_dce(value site, value earlier) {
 
 /* For a cold block, fetch the expression variants first, then their
  * arguments. Only look at a bounded prefix, even for short-circuit walks.
- * The first field of a texpr is eexpr; TBreak and TContinue are immediate. */
-CAMLprim value haxe_prefetch_block(value el) {
+ * Both Ast.expr and texpr start with the variant. Only JS generation
+ * also requests the third field of a texpr (its source position). */
+static inline value prefetch_expr_block(value el, int positions) {
 #if defined(__GNUC__) || defined(__clang__)
 	if (Is_block(el) && Is_block(Field(el, 1))) {
 		value stop = el;
 		for (int i = 0; i < 48 && Is_block(stop); ++i) {
-			value node = Field(Field(stop, 0), 0);
+			value e = Field(stop, 0);
+			if (positions)
+				__builtin_prefetch((const void *)Field(e, 2));
+			value node = Field(e, 0);
 			if (Is_block(node))
 				__builtin_prefetch((const void *)Hp_val(node));
 			stop = Field(stop, 1);
@@ -615,4 +619,12 @@ CAMLprim value haxe_prefetch_block(value el) {
 	}
 #endif
 	return Val_unit;
+}
+
+CAMLprim value haxe_prefetch_block(value el) {
+	return prefetch_expr_block(el, 0);
+}
+
+CAMLprim value haxe_prefetch_js_block(value el) {
+	return prefetch_expr_block(el, 1);
 }

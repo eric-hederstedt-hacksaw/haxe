@@ -257,6 +257,7 @@ module TexprFilter = struct
 			let e = Texpr.for_remap com.basic v e1 e2 e.epos in
 			loop e
 		| _ ->
+			(match e.eexpr with TBlock el -> prefetch_block el | _ -> ());
 			Type.map_expr_inline loop e
 		in
 		loop e

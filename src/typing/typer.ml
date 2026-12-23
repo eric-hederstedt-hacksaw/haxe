@@ -36,6 +36,8 @@ open Operators
 (* ---------------------------------------------------------------------- *)
 (* TOOLS *)
 
+external prefetch_syntax_block : Ast.expr list -> unit = "haxe_prefetch_block" [@@noalloc]
+
 let mono_or_dynamic ctx with_type p = match with_type with
 	| WithType.NoValue ->
 		t_dynamic
@@ -831,6 +833,7 @@ and format_string ctx s p =
 	| Some e -> e
 
 and type_block ctx el with_type p =
+	prefetch_syntax_block el;
 	let merge acc e = match e.eexpr with
 		| TMeta((Meta.MergeBlock,_,_), {eexpr = TBlock el}) ->
 			List.rev el @ acc
