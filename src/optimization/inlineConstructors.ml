@@ -228,7 +228,7 @@ let inline_constructors ctx original_e =
 			Type.map_expr (fun e -> mark (Type.map_expr mark_ctors e)) e
 		| TObjectDecl _ | TArrayDecl _ -> mark (Type.map_expr mark_ctors e)
 		| TNew(c,_,_) when inlineable_ctor c -> mark (Type.map_expr mark_ctors e)
-		| _ -> Type.map_expr mark_ctors e
+		| _ -> Type.map_expr_inline mark_ctors e
 	in
 
 	(*

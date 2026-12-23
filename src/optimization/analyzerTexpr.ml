@@ -257,7 +257,7 @@ module TexprFilter = struct
 			let e = Texpr.for_remap com.basic v e1 e2 e.epos in
 			loop e
 		| _ ->
-			Type.map_expr loop e
+			Type.map_expr_inline loop e
 		in
 		loop e
 end
@@ -988,7 +988,7 @@ module Fusion = struct
 			| TCall({eexpr = TIdent s},_) when is_really_unbound s ->
 				e
 			| _ ->
-				Type.map_expr loop e
+				Type.map_expr_inline loop e
 		and block loop_body el t p =
 			let el = List.rev_map loop el in
 			let el = block_element ~loop_bottom:loop_body [] el in
@@ -1106,7 +1106,7 @@ module Cleanup = struct
 			| TMeta((Meta.Ast,_,_),e1) when (match e1.eexpr with TSwitch _ -> false | _ -> true) ->
 				loop e1
 			| _ ->
-				Type.map_expr loop e
+				Type.map_expr_inline loop e
 		and block_element e =
 			let e = loop e in
 			match e.eexpr with

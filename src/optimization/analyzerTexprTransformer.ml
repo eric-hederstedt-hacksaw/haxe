@@ -813,7 +813,7 @@ and func ctx vars i =
 			if Array.length vars <> 0 then Fusion.infer_from_texpr vars e;
 			e
 		| _ ->
-			Type.map_expr loop e
+			Type.map_expr_inline loop e
 	and lhs e = match e.eexpr with
 		| TLocal v -> local e v true
 		| _ -> loop e

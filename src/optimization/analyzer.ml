@@ -158,7 +158,7 @@ module Ssa = struct
 				| TCall({eexpr = TConst (TString "phi")},_) ->
 					e
 				| _ ->
-					Type.map_expr loop e
+					Type.map_expr_inline loop e
 			in
 			loop e
 		in
@@ -465,7 +465,7 @@ module ConstPropagation = struct
 				let e1' = inline commit e1 v in
 				if e1' == e1 then e else {e with eexpr = TVar(v,Some e1')}
 			| _ ->
-				Type.map_expr commit e
+				Type.map_expr_inline commit e
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
 			if not (has_block_flag bb FlagExecutable) then bb.bb_dominator <- ctx.graph.Graph.g_unreachable;
@@ -677,7 +677,7 @@ module LocalDce = struct
 			| TVar(v,None) when not (keep v) ->
 				mk (TConst TNull) e.etype e.epos
 			| _ ->
-				Type.map_expr sweep e
+				Type.map_expr_inline sweep e
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
 			if has_block_flag bb FlagDce then begin
@@ -1049,7 +1049,7 @@ module Run = struct
 	let reduce_control_flow com =
 		let rec loop e = match e.eexpr with
 			| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TBreak | TContinue -> e
-			| _ -> Optimizer.reduce_control_flow com (Type.map_expr loop e)
+			| _ -> Optimizer.reduce_control_flow com (Type.map_expr_inline loop e)
 		in
 		loop
 

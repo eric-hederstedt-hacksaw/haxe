@@ -373,7 +373,7 @@ let rec fix_return_dynamic_from_void_function checks return_is_void =
 					mk (TBlock exprs) e.etype e.epos
 				);
 			}
-		| _ -> Type.map_expr loop e
+		| _ -> Type.map_expr_inline loop e
 	in
 	loop
 

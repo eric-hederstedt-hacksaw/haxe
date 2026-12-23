@@ -346,7 +346,7 @@ let handle_abstract_casts ctx e =
 				Type.map_expr loop e
 			end
 		| _ ->
-			Type.map_expr loop e
+			Type.map_expr_inline loop e
 	in
 	loop e
 ;;

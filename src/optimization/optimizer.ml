@@ -237,7 +237,7 @@ let map_and_sanitize ?(on_break=ignore) com reduce =
 		| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TContinue -> e
 		| _ ->
 			(match e.eexpr with TBlock el -> prefetch_block el | _ -> ());
-			sanitize_expr com (reduce loop (Type.map_expr loop e))
+			sanitize_expr com (reduce loop (Type.map_expr_inline loop e))
 	in
 	loop
 

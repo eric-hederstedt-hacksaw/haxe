@@ -116,7 +116,18 @@ let map_expr_pair f ((v,e) as pair) =
 	let e' = f e in
 	if e' == e then pair else (v,e')
 
-let map_expr f e =
+let map_expr_pairs f pairs =
+	map_expr_list (map_expr_pair f) pairs
+
+let map_expr_cases f cases =
+	map_expr_list (fun ((el,e2) as case) ->
+		let el',e2' = map_expr_list f el, f e2 in
+		if el' == el && e2' == e2 then case else (el',e2')
+	) cases
+
+(* Keep closures out of this dispatch so ocamlopt can inline it into the
+   busiest recursive passes. Use map_expr elsewhere to share the code. *)
+let[@inline] map_expr_inline f e =
 	match e.eexpr with
 	| TConst _
 	| TLocal _
@@ -169,7 +180,7 @@ let map_expr f e =
 		let el' = map_expr_list f el in
 		if el' == el then e else { e with eexpr = TBlock el' }
 	| TObjectDecl el ->
-		let el' = map_expr_list (map_expr_pair f) el in
+		let el' = map_expr_pairs f el in
 		if el' == el then e else { e with eexpr = TObjectDecl el' }
 	| TCall (e1,el) ->
 		let e1' = f e1 in
@@ -188,15 +199,12 @@ let map_expr f e =
 		if ec' == ec && e1' == e1 && e2' == e2 then e else { e with eexpr = TIf (ec',e1',e2') }
 	| TSwitch (e1,cases,def) ->
 		let e1' = f e1 in
-		let cases' = map_expr_list (fun ((el,e2) as case) ->
-			let el',e2' = map_expr_list f el, f e2 in
-			if el' == el && e2' == e2 then case else (el',e2')
-		) cases in
+		let cases' = map_expr_cases f cases in
 		let def' = map_expr_opt f def in
 		if e1' == e1 && cases' == cases && def' == def then e else { e with eexpr = TSwitch (e1',cases',def') }
 	| TTry (e1,catches) ->
 		let e1' = f e1 in
-		let catches' = map_expr_list (map_expr_pair f) catches in
+		let catches' = map_expr_pairs f catches in
 		if e1' == e1 && catches' == catches then e else { e with eexpr = TTry (e1',catches') }
 	| TReturn eo ->
 		let eo' = map_expr_opt f eo in
@@ -207,6 +215,9 @@ let map_expr f e =
 	| TMeta (m,e1) ->
 		let e1' = f e1 in
 		if e1' == e1 then e else { e with eexpr = TMeta (m,e1') }
+
+let map_expr f e =
+	(map_expr_inline [@inlined never]) f e
 
 let map_expr_type f ft fv e =
 	match e.eexpr with
