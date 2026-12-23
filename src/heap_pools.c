@@ -1,7 +1,11 @@
+#define CAML_INTERNALS
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <caml/address_class.h>
+#include <caml/gc.h>
+#include <caml/shared_heap.h>
+#include <caml/sizeclasses.h>
 
 #if defined(__GLIBC__) && defined(__GNUC__)
 #include <malloc.h>
@@ -47,11 +51,15 @@ extern void __real_caml_modify(volatile value *fp, value v);
 #define __has_feature(x) 0
 #endif
 
+#if !defined(DEBUG) && !defined(WITH_THREAD_SANITIZER) && !defined(__SANITIZE_THREAD__) && !__has_feature(thread_sanitizer)
+#define FAST_HEAP
+#endif
+
 /* Most updates are to young objects. OCaml 5.3.0's write_barrier is a
  * no-op there, so avoid loading the previous value and saving registers.
  * Keep the ordering of caml_modify (runtime/memory.c, Note [MM]). */
 void __wrap_caml_modify(volatile value *fp, value v) {
-#if !defined(DEBUG) && !defined(WITH_THREAD_SANITIZER) && !defined(__SANITIZE_THREAD__) && !__has_feature(thread_sanitizer)
+#ifdef FAST_HEAP
 	if (Is_young((value)fp)) {
 		atomic_thread_fence(memory_order_acquire);
 		atomic_store_explicit(Op_atomic_val((value)fp), v, memory_order_release);
@@ -59,6 +67,48 @@ void __wrap_caml_modify(volatile value *fp, value v) {
 	}
 #endif
 	__real_caml_modify(fp, v);
+}
+
+/* Private layouts from OCaml 5.3.0 runtime/shared_heap.c. Only the
+ * allocating domain accesses its available pools and live statistics. */
+struct pool {
+	struct pool *next;
+	value *next_obj;
+	caml_domain_state *owner;
+	unsigned int sz;
+};
+struct caml_heap_state {
+	struct pool *avail_pools[NUM_SIZECLASSES], *full_pools[NUM_SIZECLASSES];
+	struct pool *unswept_avail_pools[NUM_SIZECLASSES], *unswept_full_pools[NUM_SIZECLASSES];
+	struct large_alloc *swept_large, *unswept_large;
+	unsigned int next_to_sweep;
+	caml_domain_state *owner;
+	struct heap_stats stats;
+};
+
+extern value *__real_caml_shared_try_alloc(struct caml_heap_state *, mlsize_t, tag_t, reserved_t);
+
+/* For payloads of 1–7 words the size class is the payload size and
+ * there's no fragmentation. Only pop an existing free slot. Leave the
+ * last slot to the runtime, which moves the pool onto its full list. */
+value *__wrap_caml_shared_try_alloc(struct caml_heap_state *heap, mlsize_t size, tag_t tag, reserved_t reserved) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	if (size < 8) {
+		struct pool *pool = heap->avail_pools[size];
+		if (pool) {
+			value *p = pool->next_obj;
+			value *next = (value *)p[1];
+			if (next) {
+				pool->next_obj = next;
+				heap->stats.pool_live_blocks++;
+				heap->stats.pool_live_words += size + 1;
+				Hd_hp(p) = Make_header_with_reserved(size, tag, caml_global_heap_state.MARKED, reserved);
+				return p;
+			}
+		}
+	}
+#endif
+	return __real_caml_shared_try_alloc(heap, size, tag, reserved);
 }
 
 extern value __real_caml_compare(value a, value b);
