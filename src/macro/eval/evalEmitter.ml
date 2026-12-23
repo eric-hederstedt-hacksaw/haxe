@@ -75,6 +75,15 @@ let check_stack_depth env =
 let apply env exec =
 	exec env
 
+(* Evaluate common arities left to right without a per-call mapper closure. *)
+let eval_args env = function
+	| [] -> []
+	| [a] -> [a env]
+	| [a;b] ->
+		let v = a env in
+		[v;b env]
+	| execs -> List.map (apply env) execs
+
 (* Objects and values *)
 
 let emit_null _ = vnull
@@ -110,7 +119,7 @@ let emit_new_vector exec p env =
 	emit_new_vector_int i p env
 
 let emit_special_instance f execs env =
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	f vl
 
 let emit_object_declaration proto fa env =
@@ -300,7 +309,7 @@ let emit_super_field_call slot proto i execs p env =
 	check_stack_depth env;
 	let vthis = env.env_locals.(slot) in
 	let vf = proto.pfields.(i) in
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	call_value_on vthis vf vl
 
 (* Type.call() - immediate *)
@@ -308,7 +317,7 @@ let emit_super_field_call slot proto i execs p env =
 let emit_proto_field_call v execs p env =
 	check_stack_depth env;
 	let f = Lazy.force v in
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	env.env_leave_pmin <- p.pmin;
 	env.env_leave_pmax <- p.pmax;
 	f vl
@@ -327,7 +336,7 @@ let emit_method_call exec name execs p env =
 	let vthis = exec env in
 	let proto = get_prototype vthis p in
 	let vf = try proto_field_raise proto name with Not_found -> throw_string (Printf.sprintf "Field %s not found on prototype %s" (rev_hash name) (rev_hash proto.ppath)) p in
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	env.env_leave_pmin <- p.pmin;
 	env.env_leave_pmax <- p.pmax;
 	call_value_on vthis vf vl
@@ -340,7 +349,7 @@ let emit_field_call exec name execs p env =
 	let vf = field vthis name in
 	env.env_leave_pmin <- p.pmin;
 	env.env_leave_pmax <- p.pmax;
-	call_value_on vthis vf (List.map (apply env) execs)
+	call_value_on vthis vf (eval_args env execs)
 
 (* new() - immediate + this-binding *)
 
@@ -348,7 +357,7 @@ let emit_constructor_call proto v execs p env =
 	check_stack_depth env;
 	let f = Lazy.force v in
 	let vthis = create_instance_direct proto INormal in
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	env.env_leave_pmin <- p.pmin;
 	env.env_leave_pmax <- p.pmax;
 	ignore(f (vthis :: vl));
@@ -358,7 +367,7 @@ let emit_constructor_call proto v execs p env =
 
 let emit_special_super_call fnew execs env =
 	check_stack_depth env;
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	let vi' = fnew vl in
 	let vthis = env.env_locals.(0) in
 	(* This isn't very elegant, but it's probably a rare case to extend these types. *)
@@ -372,7 +381,7 @@ let emit_super_call v execs p env =
 	check_stack_depth env;
 	let f = Lazy.force v in
 	let vthis = env.env_locals.(0) in
-	let vl = List.map (apply env) execs in
+	let vl = eval_args env execs in
 	env.env_leave_pmin <- p.pmin;
 	env.env_leave_pmax <- p.pmax;
 	ignore(f (vthis :: vl));
@@ -385,7 +394,7 @@ let emit_call exec execs p env =
 	let v1 = exec env in
 	env.env_leave_pmin <- p.pmin;
 	env.env_leave_pmax <- p.pmax;
-	call_value v1 (List.map (apply env) execs)
+	call_value v1 (eval_args env execs)
 
 (* Read *)
 
