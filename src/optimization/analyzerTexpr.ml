@@ -1251,7 +1251,7 @@ module Purity = struct
 		List.iter (apply_to_field prefix false true c) c.cl_ordered_statics;
 		(match c.cl_constructor with Some cf -> apply_to_field prefix true false c cf | None -> ())
 
-	let infer com =
+	let infer_types com =
 		Hashtbl.clear node_lut;
 		List.iter (fun mt -> match mt with
 			| TClassDecl c ->
@@ -1268,5 +1268,19 @@ module Purity = struct
 			| Pure | MaybePure when not (Meta.has Meta.Pure node.pn_field.cf_meta) ->
 				node.pn_field.cf_meta <- (Meta.Pure,[EConst(Ident "inferredPure"),node.pn_field.cf_pos],node.pn_field.cf_pos) :: node.pn_field.cf_meta
 			| _ -> ()
-		) node_lut;
+		) node_lut
+
+	(* Keep the table capacity, but don't promote the temporary graph or
+	   retain it between compilations. A nested pass shares the table. *)
+	let infer =
+		let active = ref false in
+		let release () =
+			active := false;
+			Hashtbl.clear node_lut
+		in
+		fun com ->
+			if !active then infer_types com else begin
+				active := true;
+				Std.finally release infer_types com
+			end
 end
