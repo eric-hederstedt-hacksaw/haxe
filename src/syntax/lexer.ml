@@ -894,27 +894,36 @@ let rec word lexbuf text start length action = function
 let rec token lexbuf =
 	match lexbuf with
 	| Source b when b.byte < b.length ->
-		let c = String.unsafe_get b.text b.byte in
+		let i = b.byte in
+		let c = String.unsafe_get b.text i in
 		(match Array.unsafe_get token_actions (Char.code c) with
 		| Skip ->
-			b.byte <- b.byte + 1;
+			b.byte <- i + 1;
 			token lexbuf
 		| Newline ->
-			b.byte <- b.byte + 1;
-			if c = '\r' && b.byte < b.length && String.unsafe_get b.text b.byte = '\n' then
-				b.byte <- b.byte + 1;
-			newline lexbuf;
+			let next = i + 1 in
+			b.byte <- (if c = '\r' && next < b.length && String.unsafe_get b.text next = '\n' then next + 1 else next);
+			add_line !cur (b.byte + b.offset);
 			token lexbuf
 		| Emit t ->
-			start lexbuf;
-			b.byte <- b.byte + 1;
-			mk_tok t b.start (b.start + 1)
+			let p = i + b.offset in
+			b.start_byte <- i;
+			b.start <- p;
+			b.marked_byte <- i;
+			b.marked_offset <- b.offset;
+			b.action <- -1;
+			b.byte <- i + 1;
+			mk_tok t p (p + 1)
 		| Word (action,row) ->
-			start lexbuf;
-			b.byte <- word_end b.text b.length (b.byte + 1);
-			let len = b.byte - b.start_byte in
+			(* word sets the accepting mark at the end of the identifier. *)
+			let p = i + b.offset in
+			b.start_byte <- i;
+			b.start <- p;
+			let last = word_end b.text b.length (i + 1) in
+			b.byte <- last;
+			let len = last - i in
 			let names = if len < Array.length row then row.(len) else [] in
-			mk_tok (word lexbuf b.text b.start_byte len action names) b.start (b.start + len)
+			mk_tok (word lexbuf b.text i len action names) p (p + len)
 		| Read -> read_token lexbuf)
 	| _ -> read_token lexbuf
 
