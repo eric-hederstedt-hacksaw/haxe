@@ -555,6 +555,38 @@ and check_op dce op = match op with
 	| _ ->
 		()
 
+(* Check features before visiting either operand. Addition takes precedence
+   over the more general assignment checks, including for array elements. *)
+and check_binop dce op e1 e2 = match op,e1.eexpr with
+	| (OpAdd | OpAssignOp OpAdd),_ when is_dynamic e1.etype || is_dynamic e2.etype ->
+		check_and_add_feature dce "add_dynamic"
+	| (OpAdd | OpAssignOp OpAdd),_ when (is_string e1.etype || is_string e2.etype) && not (is_const_string e1 && is_const_string e2) ->
+		(match op,e1.eexpr with
+		| OpAssignOp _,TArray(e,_) when is_array e.etype -> check_and_add_feature dce "array_write"
+		| _ -> ());
+		check_and_add_feature dce "unsafe_string_concat"
+	| (OpAssign | OpAssignOp _),TArray({etype = TDynamic None},_) ->
+		check_op dce op;
+		check_and_add_feature dce "dynamic_array_write"
+	| (OpAssign | OpAssignOp _),TArray(e,_) when is_array e.etype ->
+		check_and_add_feature dce "array_write"
+	| (OpAssign | OpAssignOp _),TField(_,(FDynamic _ as fa)) ->
+		check_op dce op;
+		check_dynamic_write dce fa
+	| (OpAssign | OpAssignOp _),TField(_,(FAnon cf as fa)) ->
+		check_op dce op;
+		if Meta.has Meta.Optional cf.cf_meta then
+			check_anon_optional_write dce fa
+		else
+			check_anon_write dce fa
+	| (OpEq | OpNotEq),_ ->
+		if is_dynamic e1.etype || is_dynamic e2.etype then
+			check_and_add_feature dce (if op = OpEq then "dynamic_binop_==" else "dynamic_binop_!=")
+		else if ExtType.is_type_param (follow e1.etype) || ExtType.is_type_param (follow e2.etype) then
+			check_and_add_feature dce (if op = OpEq then "type_param_binop_==" else "type_param_binop_!=")
+	| _ ->
+		check_op dce op
+
 (* These calls also keep toString methods. Resolve paths and names on every
    visit, before following the callee and its arguments. *)
 and check_field_call dce ef args = match ef.eexpr,args with
@@ -625,81 +657,16 @@ and expr dce e =
 		check_and_add_feature dce "array_write";
 		check_and_add_feature dce "array_read";
 		expr dce e1;
-	| TBinop((OpAdd | OpAssignOp(OpAdd)),e1,e2) when is_dynamic e1.etype || is_dynamic e2.etype ->
-		check_and_add_feature dce "add_dynamic";
-		expr dce e1;
-		expr dce e2;
-	| TBinop( (OpAdd | (OpAssignOp OpAdd)) as op,e1,e2) when ((is_string e1.etype || is_string e2.etype) && not ( is_const_string e1 && is_const_string e2)) ->
-
-		(* add array_write if we're doing += to an array element, since this pattern comes before the array_write one *)
-		(match op, e1 with (OpAssignOp _, {eexpr = TArray({etype = t},_)}) when is_array t -> check_and_add_feature dce "array_write" | _ -> ());
-
-		check_and_add_feature dce "unsafe_string_concat";
-		expr dce e1;
-		expr dce e2;
 	| TArray(({etype = TDynamic None} as e1),e2) ->
 		check_and_add_feature dce "dynamic_array_read";
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpAssign, ({eexpr = TArray({etype = TDynamic None},_)} as e1), e2) ->
-		check_and_add_feature dce "dynamic_array_write";
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpAssignOp op, ({eexpr = TArray({etype = TDynamic None},_)} as e1), e2) ->
-		check_op dce op;
-		check_and_add_feature dce "dynamic_array_write";
 		expr dce e1;
 		expr dce e2;
 	| TArray(({etype = t} as e1),e2) when is_array t ->
 		check_and_add_feature dce "array_read";
 		expr dce e1;
 		expr dce e2;
-	| TBinop( (OpAssign | OpAssignOp _), ({eexpr = TArray({etype = t},_)} as e1), e2) when is_array t ->
-		check_and_add_feature dce "array_write";
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpAssign,({eexpr = TField(_,(FDynamic _ as fa) )} as e1),e2) ->
-		check_dynamic_write dce fa;
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpAssign,({eexpr = TField(_,(FAnon cf as fa) )} as e1),e2) ->
-		if Meta.has Meta.Optional cf.cf_meta then
-			check_anon_optional_write dce fa
-		else
-			check_anon_write dce fa;
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpAssignOp op,({eexpr = TField(_,(FDynamic _ as fa) )} as e1),e2) ->
-		check_op dce op;
-		check_dynamic_write dce fa;
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpAssignOp op,({eexpr = TField(_,(FAnon cf as fa) )} as e1),e2) ->
-		check_op dce op;
-		if Meta.has Meta.Optional cf.cf_meta then
-			check_anon_optional_write dce fa
-		else
-			check_anon_write dce fa;
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpEq,({ etype = t1} as e1), ({ etype = t2} as e2) ) when is_dynamic t1 || is_dynamic t2 ->
-		check_and_add_feature dce "dynamic_binop_==";
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpEq,({ etype = t1} as e1), ({ etype = t2} as e2) ) when ExtType.is_type_param (follow t1) || ExtType.is_type_param (follow t2) ->
-		check_and_add_feature dce "type_param_binop_==";
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpNotEq,({ etype = t1} as e1), ({ etype = t2} as e2) ) when is_dynamic t1 || is_dynamic t2 ->
-		check_and_add_feature dce "dynamic_binop_!=";
-		expr dce e1;
-		expr dce e2;
-	| TBinop(OpNotEq,({ etype = t1} as e1), ({ etype = t2} as e2) ) when ExtType.is_type_param (follow t1) || ExtType.is_type_param (follow t2) ->
-		check_and_add_feature dce "type_param_binop_!=";
-		expr dce e1;
-		expr dce e2;
 	| TBinop(op,e1,e2) ->
-		check_op dce op;
+		check_binop dce op e1 e2;
 		expr dce e1;
 		expr dce e2;
 	| TCall(({ eexpr = TField(ef, fa) } as e2), el ) ->
@@ -753,12 +720,18 @@ let index_expr e =
 			add (DceCall(ef,args));
 			loop ef;
 			List.iter loop args
-		| TBinop((OpAdd | OpEq | OpNotEq | OpMod | OpUShr | OpAssignOp _),_,_)
-		| TBinop(OpAssign,{eexpr = TField(_,(FAnon _ | FDynamic _)) | TArray _},_)
+		| TBinop(op,e1,e2) ->
+			mark e;
+			(match op,e1.eexpr with
+			| (OpAdd | OpEq | OpNotEq | OpMod | OpUShr | OpAssignOp _),_
+			| OpAssign,(TField(_,(FAnon _ | FDynamic _)) | TArray _) -> add (DceBinop(op,e1,e2))
+			| _ -> ());
+			loop e1;
+			loop e2
 		| TUnop((Increment | Decrement),_,{eexpr = TArray _}) ->
 			add (DceExpr e)
 		| TBlock _ | TFunction _ | TIf _ | TReturn _ | TWhile _ | TFor _ | TSwitch _
-		| TMeta _ | TParenthesis _ | TCast(_,None) | TArrayDecl _ | TUnop _ | TBinop _
+		| TMeta _ | TParenthesis _ | TCast(_,None) | TArrayDecl _ | TUnop _
 		| TEnumParameter _ | TEnumIndex _ ->
 			mark e;
 			Type.iter loop e
@@ -774,6 +747,7 @@ let mark_site dce = function
 	| DceModule mt -> mark_mt dce mt; mark_directly_used_mt dce mt
 	| DceField(c,cf,stat) -> mark_class dce c; mark_field dce c cf stat
 	| DceCall(ef,args) -> check_field_call dce ef args
+	| DceBinop(op,e1,e2) -> check_binop dce op e1 e2
 	| DceExpr e -> expr dce e
 
 let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with

@@ -216,6 +216,7 @@ and dce_site =
 	| DceModule of module_type
 	| DceField of tclass * tclass_field * bool
 	| DceCall of texpr * texpr list
+	| DceBinop of Ast.binop * texpr * texpr
 	| DceExpr of texpr
 
 and saved_field_expr = {
