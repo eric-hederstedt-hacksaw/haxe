@@ -59,3 +59,29 @@ void __wrap_caml_modify(volatile value *fp, value v) {
 #endif
 	__real_caml_modify(fp, v);
 }
+
+extern value __real_caml_compare(value a, value b);
+extern value __real_caml_hash(value count, value limit, value seed, value v);
+extern value caml_string_compare(value a, value b);
+extern value caml_string_hash(value seed, value s);
+
+/* Most polymorphic comparisons are on integers and strings. Avoid setting
+ * up the traversal stack for these. Physical equality is conclusive only
+ * for the total order (caml_compare), not for structural equality. */
+value __wrap_caml_compare(value a, value b) {
+	if (a == b)
+		return Val_int(0);
+	if (Is_long(a) && Is_long(b))
+		return Val_int(a < b ? -1 : 1);
+	if (Is_block(a) && Is_block(b) && Tag_val(a) == String_tag && Tag_val(b) == String_tag)
+		return caml_string_compare(a, b);
+	return __real_caml_compare(a, b);
+}
+
+/* The hash queue always starts with the root, even for a zero limit.
+ * A positive count lets us hash a string root without building the queue. */
+value __wrap_caml_hash(value count, value limit, value seed, value v) {
+	if (Long_val(count) > 0 && Is_block(v) && Tag_val(v) == String_tag)
+		return caml_string_hash(seed, v);
+	return __real_caml_hash(count, limit, seed, v);
+}
