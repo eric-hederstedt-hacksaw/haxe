@@ -488,19 +488,27 @@ module Graph = struct
 		}
 
 	let check_integrity g =
-		List.iter (fun bb ->
-			List.iter (fun edge ->
-				if edge.cfg_to = g.g_unreachable then
+		let rec outgoing bb = function
+			| [] -> ()
+			| edge :: rest ->
+				if edge.cfg_to.bb_id = g.g_unreachable.bb_id && edge.cfg_to = g.g_unreachable then
 					print_endline (Printf.sprintf "Outgoing edge from %i to the unreachable block" bb.bb_id)
 				else if not (List.memq edge edge.cfg_to.bb_incoming) then
-					print_endline (Printf.sprintf "Outgoing edge %i -> %i has no matching incoming edge" edge.cfg_from.bb_id edge.cfg_to.bb_id)
-			) bb.bb_outgoing;
-			List.iter (fun edge ->
+					print_endline (Printf.sprintf "Outgoing edge %i -> %i has no matching incoming edge" edge.cfg_from.bb_id edge.cfg_to.bb_id);
+				outgoing bb rest
+		in
+		let rec incoming bb = function
+			| [] -> ()
+			| edge :: rest ->
 				if edge.cfg_from == g.g_unreachable then
 					print_endline (Printf.sprintf "Incoming edge to %i from the unreachable block" bb.bb_id)
 				else if not (List.memq edge edge.cfg_from.bb_outgoing) then
-					print_endline (Printf.sprintf "Incoming edge %i <- %i has no matching outgoing edge" edge.cfg_to.bb_id edge.cfg_from.bb_id)
-			) bb.bb_incoming
+					print_endline (Printf.sprintf "Incoming edge %i <- %i has no matching outgoing edge" edge.cfg_to.bb_id edge.cfg_from.bb_id);
+				incoming bb rest
+		in
+		List.iter (fun bb ->
+			outgoing bb bb.bb_outgoing;
+			incoming bb bb.bb_incoming
 		) g.g_nodes
 
 	(* inference *)
@@ -522,11 +530,13 @@ module Graph = struct
 			bb.bb_dfs <- Table.length nodes;
 			let label = if parent == g.g_root then bb else parent in
 			Table.add nodes {bb; idom = bb; label};
-			List.iter (fun edge ->
-				let bb_to = edge.cfg_to in
-				if bb_to.bb_dfs = -1 then
-					loop bb bb_to
-			) bb.bb_outgoing
+			edges bb bb.bb_outgoing
+		and edges bb = function
+			| [] -> ()
+			| [edge] -> if edge.cfg_to.bb_dfs = -1 then loop bb edge.cfg_to
+			| edge :: rest ->
+				if edge.cfg_to.bb_dfs = -1 then loop bb edge.cfg_to;
+				edges bb rest
 		in
 		loop g.g_root g.g_root;
 		(* In the reverse sweep, only nodes numbered above i are linked to
