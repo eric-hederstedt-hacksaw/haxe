@@ -589,6 +589,23 @@ static inline void prefetch_header(value v) {
 	__builtin_prefetch((const void *)Hp_val(v));
 	prefetch_neighbors(v, 64);
 }
+
+/* A block walk also visits the subexpressions allocated nearby. Sample
+ * every other line beyond the immediate neighbors to limit traffic. */
+static inline void prefetch_block_lines(value v) {
+	prefetch_neighbors(v, 64);
+	prefetch_neighbors(v, 128);
+	prefetch_neighbors(v, 256);
+	prefetch_neighbors(v, 384);
+	prefetch_neighbors(v, 512);
+}
+
+static inline void prefetch_block_value(value v) {
+	if (Is_block(v)) {
+		__builtin_prefetch((const void *)Hp_val(v));
+		prefetch_block_lines(v);
+	}
+}
 #endif
 
 /* A dce_site is an ordinary variant. Its first argument is usually a
@@ -616,22 +633,17 @@ static inline value prefetch_expr_block(value el, int positions) {
 		value stop = el;
 		for (int i = 0; i < 48 && Is_block(stop); ++i) {
 			value e = Field(stop, 0);
-			prefetch_neighbors(e, 64);
+			prefetch_block_lines(e);
 			if (positions)
 				__builtin_prefetch((const void *)Field(e, 2));
-			value node = Field(e, 0);
-			if (Is_block(node))
-				prefetch_header(node);
+			prefetch_block_value(Field(e, 0));
 			stop = Field(stop, 1);
 		}
 		for (; el != stop; el = Field(el, 1)) {
 			value node = Field(Field(el, 0), 0);
 			if (Is_block(node)) {
-				for (mlsize_t i = 0; i < Wosize_val(node); ++i) {
-					value arg = Field(node, i);
-					if (Is_block(arg))
-						prefetch_header(arg);
-				}
+				for (mlsize_t i = 0; i < Wosize_val(node); ++i)
+					prefetch_block_value(Field(node, i));
 			}
 		}
 	}
