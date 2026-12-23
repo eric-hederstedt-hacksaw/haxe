@@ -1,0 +1,28 @@
+#include <stddef.h>
+
+extern void *__real_caml_plat_mem_map(size_t size, int reserve_only);
+
+/*
+ * OCaml 5.3.0 maps one 32 KiB major heap pool at a time. Batch these
+ * mappings so Linux can use transparent huge pages. Each pool remains
+ * page-aligned and can be unmapped independently during compaction.
+ * pool_acquire holds the runtime's freelist lock across this call.
+ */
+void *__wrap_caml_plat_mem_map(size_t size, int reserve_only) {
+	static unsigned char *next;
+	static size_t left;
+	const size_t chunk = 2 * 1024 * 1024;
+	if (reserve_only || size != 32 * 1024)
+		return __real_caml_plat_mem_map(size, reserve_only);
+
+	if (!left) {
+		next = __real_caml_plat_mem_map(chunk, 0);
+		if (!next)
+			return __real_caml_plat_mem_map(size, 0);
+		left = chunk;
+	}
+	unsigned char *pool = next;
+	next += size;
+	left -= size;
+	return pool;
+}

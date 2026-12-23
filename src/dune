@@ -23,13 +23,29 @@
 	(wrapped false)
 )
 
+; Only wrap the native runtime whose pool size and locking we know.
+(rule
+	(enabled_if (= %{system}-%{architecture}-%{ocaml_version} linux-amd64-5.3.0))
+	(action (progn
+		(copy heap_pools.c heap_stubs.c)
+		(write-file heap_flags.sexp "(-cclib -Wl,--wrap=caml_plat_mem_map)")))
+)
+
+(rule
+	(enabled_if (<> %{system}-%{architecture}-%{ocaml_version} linux-amd64-5.3.0))
+	(action (progn
+		(write-file heap_stubs.c "")
+		(write-file heap_flags.sexp "()")))
+)
+
 (executable
 	(name haxe)
 	(public_name haxe)
 	(package haxe)
 	(libraries haxe)
 	(modules haxe)
-	(link_flags (:include ../lib.sexp))
+	(foreign_stubs (language c) (names heap_stubs))
+	(link_flags (:include ../lib.sexp) (:include heap_flags.sexp))
 	; Uncomment to enable bytecode output for ocamldebug support
 	; (modes byte)
 )
