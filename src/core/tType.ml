@@ -215,7 +215,8 @@ and dce_site =
 	| DceVar of tvar * pos
 	| DceModule of module_type
 	| DceField of tclass * tclass_field * bool
-	| DceCall of texpr * texpr list
+	| DceInstanceCall of tclass * tparams * tclass_field
+	| DceStaticCall of tclass * tclass_field * texpr * texpr list
 	| DceBinop of Ast.binop * texpr * texpr
 	| DceExpr of texpr
 

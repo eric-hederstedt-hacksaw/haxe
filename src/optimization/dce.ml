@@ -589,11 +589,13 @@ and check_binop dce op e1 e2 = match op,e1.eexpr with
 
 (* These calls also keep toString methods. Resolve paths and names on every
    visit, before following the callee and its arguments. *)
-and check_field_call dce ef args = match ef.eexpr,args with
-	| TField(_,FInstance({cl_path = ([],"Array")},pl,{cf_name = "join"})),_ ->
+and check_instance_call dce c pl cf =
+	if cf.cf_name = "join" && c.cl_path = ([],"Array") then
 		List.iter (to_string dce) pl
-	| TField({eexpr = TTypeExpr (TClassDecl ({cl_path = (["haxe"],"Log")} as c))},FStatic (_,{cf_name="trace"})),e2 :: el
-	| TField({eexpr = TTypeExpr (TClassDecl ({cl_path = ([],"Std")} as c))},FStatic (_,{cf_name="string"})),e2 :: el ->
+
+and check_static_call dce c cf e2 el = match cf.cf_name,c.cl_path with
+	| "trace",(["haxe"],"Log")
+	| "string",([],"Std") ->
 		mark_class dce c;
 		to_string dce e2.etype;
 		begin match el with
@@ -670,7 +672,10 @@ and expr dce e =
 		expr dce e1;
 		expr dce e2;
 	| TCall(({ eexpr = TField(ef, fa) } as e2), el ) ->
-		check_field_call dce e2 el;
+		(match fa,ef,el with
+		| FInstance(c,(_ :: _ as pl),cf),_,_ -> check_instance_call dce c pl cf
+		| FStatic(_,cf),{eexpr = TTypeExpr(TClassDecl c)},arg :: args -> check_static_call dce c cf arg args
+		| _ -> ());
 		mark_t dce e2.epos e2.etype;
 		expr_field dce ef fa true;
 		List.iter dce.follow_expr el;
@@ -715,9 +720,12 @@ let index_expr e =
 			mark e;
 			add (DceField(c,cf,true));
 			loop e1
-		| TCall(({eexpr = TField(_,(FInstance _ | FStatic _))} as ef),args) ->
+		| TCall(({eexpr = TField(receiver,((FInstance _ | FStatic _) as fa))} as ef),args) ->
 			mark e;
-			add (DceCall(ef,args));
+			(match fa,receiver,args with
+			| FInstance(c,(_ :: _ as pl),cf),_,_ -> add (DceInstanceCall(c,pl,cf))
+			| FStatic(_,cf),{eexpr = TTypeExpr(TClassDecl c)},arg :: rest -> add (DceStaticCall(c,cf,arg,rest))
+			| _ -> ());
 			loop ef;
 			List.iter loop args
 		| TBinop(op,e1,e2) ->
@@ -746,7 +754,8 @@ let mark_site dce = function
 	| DceVar(v,p) -> mark_t dce p v.v_type
 	| DceModule mt -> mark_mt dce mt; mark_directly_used_mt dce mt
 	| DceField(c,cf,stat) -> mark_class dce c; mark_field dce c cf stat
-	| DceCall(ef,args) -> check_field_call dce ef args
+	| DceInstanceCall(c,pl,cf) -> check_instance_call dce c pl cf
+	| DceStaticCall(c,cf,arg,args) -> check_static_call dce c cf arg args
 	| DceBinop(op,e1,e2) -> check_binop dce op e1 e2
 	| DceExpr e -> expr dce e
 
