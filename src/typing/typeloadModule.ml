@@ -144,7 +144,7 @@ module ModuleLevel = struct
 					e_restore = (fun () -> ());
 					e_private = priv;
 					e_extern = List.mem EExtern d.d_flags;
-					e_constrs = PMap.empty;
+					e_constrs = PMap.create String.compare;
 					e_names = [];
 					e_type = enum_module_type m path p;
 				} in
@@ -524,7 +524,7 @@ module TypeLevel = struct
 		let names = ref [] in
 		let index = ref 0 in
 		let is_flat = ref true in
-		let fields = ref PMap.empty in
+		let fields = ref empty_class_fields in
 		List.iter (fun c ->
 			if PMap.mem (fst c.ec_name) e.e_constrs then typing_error ("Duplicate constructor " ^ fst c.ec_name) (pos c.ec_name);
 			let f,cf = load_enum_field ctx e et is_flat index c in
@@ -735,7 +735,7 @@ let create_typer_context_for_module ctx m = {
 		curfield = null_field;
 		tthis = mk_mono();
 		ret = mk_mono();
-		locals = PMap.empty;
+		locals = empty_locals;
 		type_params = [];
 		curfun = FunStatic;
 		untyped = false;

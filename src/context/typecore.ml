@@ -282,6 +282,8 @@ let unify_raise_custom uctx t1 t2 p =
 
 let unify_raise = unify_raise_custom default_unification_context
 
+let empty_locals : (string,tvar) PMap.t = PMap.create String.compare
+
 let save_locals ctx =
 	let locals = ctx.locals in
 	(fun() -> ctx.locals <- locals)

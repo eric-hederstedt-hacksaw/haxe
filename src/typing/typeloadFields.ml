@@ -656,7 +656,7 @@ let create_typer_context_for_field ctx cctx fctx cff =
 	let ctx = {
 		ctx with
 		pass = PBuildClass; (* will be set later to PTypeExpr *)
-		locals = PMap.empty;
+		locals = empty_locals;
 		opened = [];
 		monomorphs = {
 			perfunction = [];

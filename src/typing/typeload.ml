@@ -298,7 +298,7 @@ let check_param_constraints ctx t map c p =
 				in
 				match follow t with
 				| TInst({cl_kind = KExpr e},_) ->
-					let e = type_expr {ctx with locals = PMap.empty} e (WithType.with_type ti) in
+					let e = type_expr {ctx with locals = empty_locals} e (WithType.with_type ti) in
 					begin try unify_raise e.etype ti p
 					with Error (Unify _,_,_) -> fail() end
 				| _ ->
