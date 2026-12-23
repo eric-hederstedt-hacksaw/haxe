@@ -27,57 +27,60 @@ let s_expr_pretty e = s_expr_pretty false "" false (s_type (print_context())) e
 
 let is_stack_allocated c = Meta.has Meta.StructAccess c.cl_meta
 
-let map_values ?(allow_control_flow=true) f e =
-	let branching = ref false in
-	let efinal = ref None in
-	let f e =
-		if !branching then
-			f e
-		else begin
-			efinal := Some e;
-			mk (TConst TNull) e.etype e.epos
+type value_context =
+	| ValueRoot
+	| ValueBlock
+	| ValueBranch
+
+(* A block has a single final value until we enter a branch. Within branches
+   each value must be mapped in place instead. *)
+let map_final_value f context e = match context with
+	| ValueBranch -> f e,None
+	| ValueRoot | ValueBlock -> mk (TConst TNull) e.etype e.epos,Some e
+
+let rec map_value allow_control_flow f context e = match e.eexpr with
+	| TIf(e1,e2,Some e3) ->
+		let e2 = map_branch allow_control_flow f e2 in
+		let e3 = map_branch allow_control_flow f e3 in
+		{e with eexpr = TIf(e1,e2,Some e3)},None
+	| TSwitch(e1,cases,edef) ->
+		let cases = List.map (fun (el,e) -> el,map_branch allow_control_flow f e) cases in
+		let edef = Option.map (map_branch allow_control_flow f) edef in
+		{e with eexpr = TSwitch(e1,cases,edef)},None
+	| TBlock [e1] ->
+		map_value allow_control_flow f context e1
+	| TBlock el ->
+		begin match List.rev el with
+		| e1 :: el ->
+			let context = if context = ValueRoot then ValueBlock else context in
+			let e1,efinal = map_value allow_control_flow f context e1 in
+			let e = {e with eexpr = TBlock (List.rev (e1 :: el))} in
+			{e with eexpr = TMeta((Meta.MergeBlock,[],e.epos),e)},efinal
+		| [] ->
+			map_final_value f context e
 		end
-	in
-	let rec loop complex e = match e.eexpr with
-		| TIf(e1,e2,Some e3) ->
-			branching := true;
-			let e2 = loop true e2 in
-			let e3 = loop true e3 in
-			{e with eexpr = TIf(e1,e2,Some e3)}
-		| TSwitch(e1,cases,edef) ->
-			branching := true;
-			let cases = List.map (fun (el,e) -> el,loop true e) cases in
-			let edef = Option.map (loop true) edef in
-			{e with eexpr = TSwitch(e1,cases,edef)}
-		| TBlock [e1] ->
-			loop complex e1
-		| TBlock el ->
-			begin match List.rev el with
-			| e1 :: el ->
-				let e1 = loop true e1 in
-				let e = {e with eexpr = TBlock (List.rev (e1 :: el))} in
-				{e with eexpr = TMeta((Meta.MergeBlock,[],e.epos),e)}
-			| [] ->
-				f e
-			end
-		| TTry(e1,catches) ->
-			branching := true;
-			let e1 = loop true e1 in
-			let catches = List.map (fun (v,e) -> v,loop true e) catches in
-			{e with eexpr = TTry(e1,catches)}
-		| TMeta(m,e1) ->
-			{e with eexpr = TMeta(m,loop complex e1)}
-		| TParenthesis e1 ->
-			{e with eexpr = TParenthesis (loop complex e1)}
-		| TBreak | TContinue | TThrow _ | TReturn _ ->
-			if not allow_control_flow then raise Exit;
-			e
-		| _ ->
-			if not complex then raise Exit;
-			f e
-	in
-	let e = loop false e in
-	e,!efinal
+	| TTry(e1,catches) ->
+		let e1 = map_branch allow_control_flow f e1 in
+		let catches = List.map (fun (v,e) -> v,map_branch allow_control_flow f e) catches in
+		{e with eexpr = TTry(e1,catches)},None
+	| TMeta(m,e1) ->
+		let e1,efinal = map_value allow_control_flow f context e1 in
+		{e with eexpr = TMeta(m,e1)},efinal
+	| TParenthesis e1 ->
+		let e1,efinal = map_value allow_control_flow f context e1 in
+		{e with eexpr = TParenthesis e1},efinal
+	| TBreak | TContinue | TThrow _ | TReturn _ ->
+		if not allow_control_flow then raise Exit;
+		e,None
+	| _ ->
+		if context = ValueRoot then raise Exit;
+		map_final_value f context e
+
+and map_branch allow_control_flow f e =
+	fst (map_value allow_control_flow f ValueBranch e)
+
+let map_values ?(allow_control_flow=true) f e =
+	map_value allow_control_flow f ValueRoot e
 
 let can_throw e =
 	let rec loop e = match e.eexpr with
