@@ -462,7 +462,9 @@ let is_forced_inline c cf =
 	| _ -> false
 
 let needs_inline ctx c cf =
-	cf.cf_kind = Method MethInline && ctx.allow_inline && (ctx.g.doinline || is_forced_inline c cf)
+	match cf.cf_kind with
+	| Method MethInline -> ctx.allow_inline && (ctx.g.doinline || is_forced_inline c cf)
+	| _ -> false
 
 (** checks if we can access to a given class field using current context *)
 let rec can_access ctx c cf stat =

@@ -136,6 +136,9 @@ let find_type_in_current_module_context ctx pack name =
 	in
 	find_local ctx.m.curmod.m_types
 
+(* A failed lookup usually returns the path passed to do_load_module. *)
+let same_module_path (a : Globals.path) b = a == b || a = b
+
 let find_in_wildcard_imports ctx mname p f =
 	let rec loop l =
 		match l with
@@ -148,7 +151,7 @@ let find_in_wildcard_imports ctx mname p f =
 				let m =
 					try
 						ctx.g.do_load_module ctx path p
-					with Error (Module_not_found mpath,_,_) when mpath = path ->
+					with Error (Module_not_found mpath,_,_) when same_module_path mpath path ->
 						raise Not_found
 				in
 				let r = f m ~resume:true in
@@ -169,7 +172,7 @@ let find_in_modules_starting_from_current_package ~resume ctx mname p f =
 			let m =
 				try
 					ctx.g.do_load_module ctx path p
-				with Error (Module_not_found mpath,_,_) when resume && mpath = path ->
+				with Error (Module_not_found mpath,_,_) when resume && same_module_path mpath path ->
 					raise Not_found
 			in
 			f m ~resume:resume
@@ -178,7 +181,7 @@ let find_in_modules_starting_from_current_package ~resume ctx mname p f =
 				let m =
 					try
 						ctx.g.do_load_module ctx path p
-					with Error (Module_not_found mpath,_,_) when mpath = path ->
+					with Error (Module_not_found mpath,_,_) when same_module_path mpath path ->
 						raise Not_found
 					in
 				f m ~resume:true;
@@ -206,7 +209,7 @@ let load_unqualified_type_def ctx mname tname p =
 let load_module ctx path p =
 	try
 		ctx.g.do_load_module ctx path p
-	with Error (Module_not_found mpath,_,_) as exc when mpath = path ->
+	with Error (Module_not_found mpath,_,_) as exc when same_module_path mpath path ->
 		match path with
 		| ("std" :: pack, name) ->
 			ctx.g.do_load_module ctx (pack,name) p
@@ -221,7 +224,7 @@ let load_qualified_type_def ctx pack mname tname p =
 	load a type or a subtype definition
 *)
 let load_type_def ctx p t =
-	if t = Parser.magic_type_path then
+	if String.length t.tname = 0 && t = Parser.magic_type_path then
 		raise_fields (DisplayToplevel.collect ctx TKType NoValue true) CRTypeHint (DisplayTypes.make_subject None p);
 	(* The type name is the module name or the module sub-type name *)
 	let tname = (match t.tsub with None -> t.tname | Some n -> n) in
@@ -337,7 +340,7 @@ let rec load_instance' ctx (t,p) allow_no_params =
 		if allow_no_params && t.tparams = [] && not is_rest then begin
 			let monos = Monomorph.spawn_constrained_monos (fun t -> t) types in
 			f (monos)
-		end else if path = ([],"Dynamic") then
+		end else if fst path = [] && snd path = "Dynamic" then
 			match t.tparams with
 			| [] -> t_dynamic
 			| [TPType t] -> TDynamic (Some (load_complex_type ctx true t))
