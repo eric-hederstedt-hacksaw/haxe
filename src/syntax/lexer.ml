@@ -509,7 +509,42 @@ let rec skip_header lexbuf =
 	| "" | eof -> ()
 	| _ -> die "" __LOC__
 
+(* For validated sources, skip whitespace and emit unambiguous single-byte
+   tokens without entering the automaton. Keep its start and backtrack marks. *)
+let punctuation lexbuf t =
+	match lexbuf with
+	| Source b ->
+		start lexbuf;
+		b.byte <- b.byte + 1;
+		mk_tok t b.start (b.start + 1)
+	| Fallback _ -> assert false
+
 let rec token lexbuf =
+	match lexbuf with
+	| Source b when b.byte < b.length ->
+		(match String.unsafe_get b.text b.byte with
+		| ' ' | '\t' ->
+			b.byte <- b.byte + 1;
+			token lexbuf
+		| '\n' ->
+			b.byte <- b.byte + 1;
+			newline lexbuf;
+			token lexbuf
+		| ';' -> punctuation lexbuf Semicolon
+		| ':' -> punctuation lexbuf DblDot
+		| ',' -> punctuation lexbuf Comma
+		| '[' -> punctuation lexbuf BkOpen
+		| ']' -> punctuation lexbuf BkClose
+		| '{' -> punctuation lexbuf BrOpen
+		| '}' -> punctuation lexbuf BrClose
+		| '(' -> punctuation lexbuf POpen
+		| ')' -> punctuation lexbuf PClose
+		| '@' -> punctuation lexbuf At
+		| '>' -> punctuation lexbuf (Binop OpGt)
+		| _ -> read_token lexbuf)
+	| _ -> read_token lexbuf
+
+and read_token lexbuf =
 	match%sedlex lexbuf with
 	| eof -> mk lexbuf Eof
 	| Plus (Chars " \t") -> token lexbuf
