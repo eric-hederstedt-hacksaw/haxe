@@ -923,7 +923,7 @@ let save_class_state ~save_state ctx t =
 			f.cf_overloads <- overloads
 		in
 		let mk_pmap lst =
-			List.fold_left (fun pmap f -> PMap.add f.cf_name f pmap) PMap.empty lst
+			List.fold_left (fun pmap f -> PMap.add f.cf_name f pmap) empty_class_fields lst
 		in
 
 		let meta = c.cl_meta and path = c.cl_path and ext = (has_class_flag c CExtern) in
