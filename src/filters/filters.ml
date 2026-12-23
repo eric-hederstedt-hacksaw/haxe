@@ -914,13 +914,20 @@ let save_class_state ~save_state ctx t =
 			save_field f,f.cf_overloads,List.map save_field f.cf_overloads
 		in
 		let restore (f,name,kind,expr,t,meta,params) =
-			f.cf_name <- name; f.cf_kind <- kind; f.cf_expr <- expr; f.cf_type <- t; f.cf_meta <- meta; f.cf_params <- params;
+			(* Most saved fields and locals are unchanged. Avoid the GC write
+			   barrier on these long-lived objects when restoring a module. *)
+			if f.cf_name != name then f.cf_name <- name;
+			if f.cf_kind != kind then f.cf_kind <- kind;
+			if f.cf_expr != expr then f.cf_expr <- expr;
+			if f.cf_type != t then f.cf_type <- t;
+			if f.cf_meta != meta then f.cf_meta <- meta;
+			if f.cf_params != params then f.cf_params <- params;
 			f
 		in
 		let restore_field (field,overloads,saved) =
 			let f = restore field in
 			List.iter (fun field -> ignore (restore field)) saved;
-			f.cf_overloads <- overloads
+			if f.cf_overloads != overloads then f.cf_overloads <- overloads
 		in
 		let mk_pmap lst =
 			List.fold_left (fun pmap f -> PMap.add f.cf_name f pmap) empty_class_fields lst
@@ -953,7 +960,7 @@ let save_class_state ~save_state ctx t =
 			Option.may restore_field csr;
 			c.cl_constructor <- ctor;
 			c.cl_descendants <- [];
-			List.iter (fun (v, t) -> v.v_type <- t) !vars;
+			List.iter (fun (v,t) -> if v.v_type != t then v.v_type <- t) !vars;
 		)
 	| TEnumDecl en ->
 		let path = en.e_path in
