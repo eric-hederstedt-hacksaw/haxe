@@ -61,21 +61,33 @@ let rec next_escape s len i =
 let add_escape b c =
 	Buffer.add_uint16_le b (Char.code '\\' lor (Char.code c lsl 8))
 
+(* In embedded sources a newline and its indentation often form one
+   uninterrupted run. Write common pairs together and scan past the run. *)
+let escaped_tabs = String.get_int32_le "\\t\\t" 0
+let escaped_lf_tab = String.get_int32_le "\\n\\t" 0
+let escaped_crlf = String.get_int32_le "\\r\\n" 0
+
 (* Copy unescaped spans at once. The last source-map chunk can be shorter
    than its backing string, so only scan up to len. *)
 let rec add_escaped_from hex b s len start i =
 	if i > start then Buffer.add_substring b s start (i - start);
-	if i < len then begin
-		begin match s.[i] with
-		| '\n' -> add_escape b 'n'
-		| '\t' -> add_escape b 't'
-		| '\r' -> add_escape b 'r'
-		| ('"' | '\\') as c -> add_escape b c
-		| c when hex -> Buffer.add_string b (Printf.sprintf "\\x%.2X" (int_of_char c))
-		| c -> Buffer.add_char b c
-		end;
-		add_escaped_from hex b s len (i + 1) (next_escape s len (i + 1))
-	end
+	if i < len then add_escape_run hex b s len i
+and add_escape_run hex b s len i =
+	let n = match s.[i] with
+		| '\t' when i + 1 < len && s.[i + 1] = '\t' -> Buffer.add_int32_le b escaped_tabs; 2
+		| '\n' when i + 1 < len && s.[i + 1] = '\t' -> Buffer.add_int32_le b escaped_lf_tab; 2
+		| '\r' when i + 1 < len && s.[i + 1] = '\n' -> Buffer.add_int32_le b escaped_crlf; 2
+		| '\n' -> add_escape b 'n'; 1
+		| '\t' -> add_escape b 't'; 1
+		| '\r' -> add_escape b 'r'; 1
+		| ('"' | '\\') as c -> add_escape b c; 1
+		| c when hex -> Buffer.add_string b (Printf.sprintf "\\x%.2X" (int_of_char c)); 1
+		| c -> Buffer.add_char b c; 1
+	in
+	let i = i + n in
+	if i < len then match s.[i] with
+		| '\000'..'\031' | '"' | '\\' -> add_escape_run hex b s len i
+		| _ -> add_escaped_from hex b s len i (next_escape s len (i + 1))
 
 let add_escaped ?(hex=true) b s len =
 	if len > 0 then add_escaped_from hex b s len 0 (next_escape s len 0)
