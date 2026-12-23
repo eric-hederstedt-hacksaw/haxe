@@ -195,12 +195,14 @@ module BasicBlock = struct
 			bb_to.bb_incoming <- edge :: bb_to.bb_incoming;
 		end
 
-	let _create id kind t p =
-		let rec bb = {
-			bb_kind = kind;
-			bb_id = id;
-			bb_type = t;
-			bb_pos = p;
+	let _create =
+		(* Only the template needs recursive initialization. Allocate each
+		   block once and set its self-link before exposing it. *)
+		let rec empty = {
+			bb_kind = BKUnreachable;
+			bb_id = 0;
+			bb_type = t_dynamic;
+			bb_pos = null_pos;
 			bb_closed = false;
 			bb_flags = 0;
 			bb_el = empty_exprs;
@@ -210,7 +212,7 @@ module BasicBlock = struct
 			bb_outgoing = [];
 			bb_incoming = [];
 			bb_dfs = -1;
-			bb_dominator = bb;
+			bb_dominator = empty;
 			bb_dominated = [];
 			bb_df = [];
 			bb_syntax_edge = SENone;
@@ -218,7 +220,10 @@ module BasicBlock = struct
 			bb_var_writes = [];
 			bb_scopes = [];
 		} in
-		bb
+		fun id kind t p ->
+			let bb = {empty with bb_id = id; bb_kind = kind; bb_type = t; bb_pos = p} in
+			bb.bb_dominator <- bb;
+			bb
 
 	let in_scope bb bb' = match bb'.bb_scopes with
 		| [] -> abort (Printf.sprintf "Scope-less block (kind: %s)" (s_block_kind bb'.bb_kind)) bb'.bb_pos
@@ -445,9 +450,8 @@ module Graph = struct
 
 	type dom_bb_info = {
 		bb : BasicBlock.t;
-		parent : BasicBlock.t;
 		mutable idom : BasicBlock.t;
-		mutable label : dom_bb_info;
+		mutable label : BasicBlock.t;
 	}
 
 	(* Infers the immediate dominators for all reachable blocks. This function can be run multiple times
@@ -458,8 +462,8 @@ module Graph = struct
 		let rec loop parent bb =
 			bb.bb_dominated <- [];
 			bb.bb_dfs <- Table.length nodes;
-			let rec bbi = {bb; parent; idom = bb; label = bbi} in
-			Table.add nodes bbi;
+			let label = if parent == g.g_root then bb else parent in
+			Table.add nodes {bb; idom = bb; label};
 			List.iter (fun edge ->
 				let bb_to = edge.cfg_to in
 				if bb_to.bb_dfs = -1 then
@@ -467,19 +471,23 @@ module Graph = struct
 			) bb.bb_outgoing
 		in
 		loop g.g_root g.g_root;
-		(* Labels compare original DFS numbers, not computed dominators. These
-		   decrease strictly along parent links, so the minimum is always at
-		   the top of the linked path. As before, don't link through the root. *)
-		let rec eval v =
+		(* In the reverse sweep, only nodes numbered above i are linked to
+		   their DFS parents. Stop at the first unlinked node or child of
+		   the root, halving the linked path as we go. *)
+		let rec eval i bb =
+			if bb.bb_dfs >= 0 && bb.bb_dfs <= i then bb else
+			let v = get_info bb in
 			let p = v.label in
-			if p == v then v.bb else begin
-				v.label <- p.label;
-				eval v.label
+			if p == bb || p.bb_dfs <= i then p else begin
+				v.label <- (get_info p).label;
+				eval i v.label
 			end
 		in
-		let earlier bb edge =
-			let pred = eval (get_info edge.cfg_from) in
-			if pred.bb_dfs < bb.bb_dfs then pred else bb
+		let rec earliest i best = function
+			| [] -> best
+			| edge :: rest ->
+				let pred = eval i edge.cfg_from in
+				earliest i (if pred.bb_dfs < best.bb_dfs then pred else best) rest
 		in
 		for i = Table.length nodes - 1 downto 1 do
 			let w = Table.get nodes i in
@@ -488,8 +496,7 @@ module Graph = struct
 			   the tree parent is a predecessor) is thus an ancestor of w.
 			   Until that ancestor is linked, re-evaluating w cannot give a
 			   smaller label, so no pending bucket or correction is needed. *)
-			w.idom <- List.fold_left earlier w.bb w.bb.bb_incoming;
-			if w.parent != g.g_root then w.label <- get_info w.parent
+			w.idom <- earliest i w.bb w.bb.bb_incoming
 		done;
 		Table.iter (fun bbi ->
 			bbi.bb.bb_dfs <- -1;
