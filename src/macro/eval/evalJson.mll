@@ -58,6 +58,47 @@ let number decimal lexbuf =
 		match int_of_string_opt s with
 		| Some i -> integer_value i
 		| None -> vfloat (float_of_string s)
+
+let powers_of_ten = [|1.;10.;100.;1e3;1e4;1e5;1e6;1e7;1e8;1e9;1e10;1e11;1e12;1e13;1e14|]
+
+(* After the first array element, scan compact runs of short numbers in
+   one pass. Keep the same 16-byte bound as [number]. Resume the lexer
+   before the comma unless the entire next element is recognized. *)
+let rec number_run array lexbuf len acc sep =
+	let bytes = lexbuf.Lexing.lex_buffer in
+	let stop = lexbuf.Lexing.lex_buffer_len in
+	let pos = sep + 1 in
+	if pos >= stop || Bytes.get bytes sep <> ',' then begin
+		lexbuf.Lexing.lex_curr_pos <- sep;
+		array len acc lexbuf
+	end else
+	let negative = Bytes.get bytes pos = '-' in
+	let first = if negative then pos + 1 else pos in
+	let i = ref first and n = ref 0 and dot = ref (-1) in
+	while !i < stop && !i - first < 16 && (match Bytes.get bytes !i with
+		| '0'..'9' as c -> n := !n * 10 + Char.code c - Char.code '0'; true
+		| '.' when !dot < 0 -> dot := !i; true
+		| _ -> false)
+	do incr i done;
+	let last = !i in
+	let dot = if !dot < 0 then last else !dot in
+	(* Require an integer part without leading zeros and a digit after a dot. *)
+	if dot = first || last = dot + 1 || last = stop ||
+			(dot > first + 1 && Bytes.get bytes first = '0') ||
+			(match Bytes.get bytes last with ',' | ']' -> false | _ -> true) then begin
+		lexbuf.Lexing.lex_curr_pos <- sep;
+		array len acc lexbuf
+	end else
+	let v = if last = dot then integer_value (if negative then - !n else !n) else
+		let f = float_of_int !n in
+		vfloat ((if negative then -.f else f) /. powers_of_ten.(last - dot - 1))
+	in
+	let acc = Value v :: acc in
+	if Bytes.get bytes last = ']' then begin
+		lexbuf.Lexing.lex_curr_pos <- last + 1;
+		make_array (len + 1) acc
+	end else
+		number_run array lexbuf (len + 1) acc last
 }
 
 let space = [' ' '\t' '\r' '\n']
@@ -87,7 +128,11 @@ rule value = parse
 	| decimal { Value (number true lexbuf) }
 	| exponent as s { Value (vfloat (float_of_string s)) }
 	| '[' space* ']' { Value (EvalEncode.encode_array_a [||]) }
-	| '[' { array 1 [value lexbuf] lexbuf }
+	| '[' {
+		let v = value lexbuf in
+		if Sys.word_size = 64 then number_run array lexbuf 1 [v] lexbuf.Lexing.lex_curr_pos
+		else array 1 [v] lexbuf
+	}
 	| '{' space* '}' { Object [] }
 	| '{' { field [] lexbuf }
 	| _ | eof { raise Fallback }
