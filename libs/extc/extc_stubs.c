@@ -18,6 +18,7 @@
  */
 
 #include <assert.h>
+#include <string.h>
 #include <caml/alloc.h>
 #include <caml/memory.h>
 #include <caml/callback.h>
@@ -32,7 +33,6 @@
 #	include <dlfcn.h>
 #	include <limits.h>
 #	include <unistd.h>
-#	include <string.h>
 #	include <termios.h>
 #	include <stdio.h>
 #	include <time.h>
@@ -627,6 +627,22 @@ CAMLprim value haxe_prefetch_field_expr(value e, value node) {
 		prefetch_header(node);
 #endif
 	return Val_unit;
+}
+
+CAMLprim value haxe_escape_source_chunk(value input, value length, value escapes, value output) {
+	mlsize_t n = Long_val(length), pos = 0;
+	if (n > caml_string_length(input) || n > caml_string_length(output) / 4 ||
+			caml_string_length(escapes) != 1280 || input == output || escapes == output)
+		return Val_int(-1);
+	const unsigned char *src = (const unsigned char *)String_val(input);
+	const unsigned char *table = (const unsigned char *)String_val(escapes);
+	unsigned char *dst = (unsigned char *)Bytes_val(output);
+	for (mlsize_t i = 0; i < n; ++i) {
+		unsigned c = src[i];
+		memcpy(dst + pos, table + 4 * c, 4);
+		pos += 1 + (table[1024 + c] & 3);
+	}
+	return Val_long(pos);
 }
 
 /* A dce_site is an ordinary variant. Its first argument is usually a

@@ -350,6 +350,22 @@ let print ctx =
 		Rbuffer.add_string ctx.buf s
 	end)
 
+(* Derive the byte expansions from the ordinary string escaper. Each fits
+   in four bytes; the last 256 bytes give their lengths minus one. *)
+let source_escapes = lazy (
+	let table = Bytes.make 1280 '\000' in
+	for i = 0 to 255 do
+		let s = StringHelper.s_escape (String.make 1 (Char.chr i)) in
+		let n = String.length s in
+		assert (n > 0 && n <= 4);
+		Bytes.blit_string s 0 table (4 * i) n;
+		Bytes.set table (1024 + i) (Char.chr (n - 1))
+	done;
+	Bytes.unsafe_to_string table
+)
+
+external escape_source_chunk : bytes -> int -> string -> bytes -> int = "haxe_escape_source_chunk" [@@noalloc]
+
 (* Compare a partial input buffer against an already read source without
    allocating a new string for every cache hit. *)
 let rec same_chunk chunk bytes offset i len =
@@ -385,11 +401,15 @@ let write_mappings ctx smap =
 			if ctx.com.compilation_step > 1 then Some (ctx.com.cs#start_source_map (List.length sources))
 			else None
 		in
+		let scratch = if cache = None then Bytes.create (4 * Bytes.length chunk) else Bytes.empty in
 		let rec read ch =
 			let n = input ch chunk 0 (Bytes.length chunk) in
 			if n > 0 then begin
 				(match cache with
-				| None -> StringHelper.add_escaped content (Bytes.unsafe_to_string chunk) n
+				| None ->
+					let n = escape_source_chunk chunk n (Lazy.force source_escapes) scratch in
+					if n < 0 then assert false;
+					Buffer.add_subbytes content scratch 0 n
 				| Some _ -> Buffer.add_subbytes content chunk 0 n);
 				read ch
 			end
