@@ -671,6 +671,7 @@ type analyzer_context = {
 	identifier : string;
 	mutable entry : BasicBlock.t;
 	mutable has_unbound : bool;
+	mutable deep_sweep : bool;
 	mutable loop_counter : int;
 	mutable loop_stack : int list;
 	mutable debug_exprs : (string * texpr) list;

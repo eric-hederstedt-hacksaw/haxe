@@ -679,6 +679,8 @@ module LocalDce = struct
 			) bb.bb_outgoing
 		in
 		mark ctx.graph.g_root;
+		(* On fully lowered graphs there are no declarations or local
+		   assignments below the roots, even after propagation. *)
 		let rec sweep e = match e.eexpr with
 			| TBinop(OpAssign,{eexpr = TLocal v},e2) | TVar(v,Some e2) when not (keep v) ->
 				if has_side_effect e2 then
@@ -688,7 +690,7 @@ module LocalDce = struct
 			| TVar(v,None) when not (keep v) ->
 				mk (TConst TNull) e.etype e.epos
 			| _ ->
-				Type.map_expr_inline sweep e
+				if ctx.deep_sweep then Type.map_expr_inline sweep e else e
 		in
 		Graph.iter_dom_tree ctx.graph (fun bb ->
 			if has_block_flag bb FlagDce then begin
@@ -940,6 +942,7 @@ module Run = struct
 			identifier = identifier;
 			entry = g.g_unreachable;
 			has_unbound = false;
+			deep_sweep = true;
 			loop_counter = 0;
 			loop_stack = [];
 			debug_exprs = [];

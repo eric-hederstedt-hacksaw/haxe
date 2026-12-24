@@ -124,6 +124,8 @@ let check_expr predicate e = check_expr_inline predicate e
 
 (* Most filter passes leave most expressions unchanged. Share their nodes and
    child lists, falling back to List.map to bound recursion on long lists. *)
+let map_expr_list_limit = 128
+
 let map_expr_list f l =
 	let rec loop f depth l = match l with
 		| [] -> l
@@ -133,7 +135,7 @@ let map_expr_list f l =
 			let el' = loop f (depth - 1) el in
 			if e' == e && el' == el then l else e' :: el'
 	in
-	loop f 128 l
+	loop f map_expr_list_limit l
 
 let map_expr_opt f eo = match eo with
 	| None -> eo

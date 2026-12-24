@@ -85,6 +85,7 @@ let rec func ctx bb tf t p =
 		g.g_unreachable
 	in
 	let check_unbound_call s el =
+		ctx.deep_sweep <- true;
 		if s = "$ref" then begin match el with
 			| [{eexpr = TLocal v}] -> add_var_flag v VCaptured
 			| _ -> ()
@@ -145,6 +146,7 @@ let rec func ctx bb tf t p =
 		| TBinop(OpAssignOp op,({eexpr = TField(e1,fa)} as ef),e2) ->
 			field_assign_op bb op e ef e1 fa e2
 		| TBinop((OpAssign | OpAssignOp _) as op,e1,e2) ->
+			ctx.deep_sweep <- true;
 			let bb,e1 = value bb e1 in
 			let bb,e2 = value bb e2 in
 			bb,{e with eexpr = TBinop(op,e1,e2)}
@@ -225,6 +227,8 @@ let rec func ctx bb tf t p =
 		no_void e.etype e.epos;
 		bb,e
 	and ordered_value_list bb el =
+		(* Even an identity walk rebuilds long lists in Texpr.map_expr_list. *)
+		if List.compare_length_with el Texpr.map_expr_list_limit > 0 then ctx.deep_sweep <- true;
 		Hashtbl.clear modified_locals;
 		lower_values bb [] (plan_values false [] (List.rev el))
 	and lower_values bb acc = function
@@ -350,6 +354,7 @@ let rec func ctx bb tf t p =
 			| e1 :: el -> bb,{e with eexpr = TCall(e1,el)}
 			| _ -> die "" __LOC__
 	and array_assign_op bb op e ea e1 e2 e3 =
+		ctx.deep_sweep <- true;
 		let bb,e1 = bind_to_temp bb e1 in
 		let bb,e2 = bind_to_temp bb e2 in
 		let ea = {ea with eexpr = TArray(e1,e2)} in
@@ -359,6 +364,7 @@ let rec func ctx bb tf t p =
 		add_texpr bb {e with eexpr = TBinop(OpAssign,ea,eop)};
 		bb,ea
 	and field_assign_op bb op e ef e1 fa e2 =
+		ctx.deep_sweep <- true;
 		let bb,e1 = match fa with
 			| FInstance(c,_,_) | FClosure(Some(c,_),_) when is_stack_allocated c -> bb,e1
 			| _ -> bind_to_temp bb e1
@@ -513,6 +519,9 @@ let rec func ctx bb tf t p =
 			in
 			List.iter (fun bb -> add_cfg_edge bb bb_next CFGGoto) bb_breaks;
 			set_syntax_edge bb_loop_pre (SEWhile(bb_loop_body,bb_next,e.epos));
+			(match e1.eexpr with
+			| TConst _ | TParenthesis {eexpr = TConst _} -> ()
+			| _ -> ctx.deep_sweep <- true);
 			bb_loop_pre.bb_terminator <- TermCondBranch e1;
 			if bb_loop_body_next != g.g_unreachable then add_cfg_edge bb_loop_body_next bb_loop_pre CFGGoto;
 			add_cfg_edge bb_loop_pre bb_loop_body CFGGoto;
@@ -687,6 +696,9 @@ let rec func ctx bb tf t p =
 	bb_root,bb_exit
 
 let from_tfunction ctx tf t p =
+	(* Lowering moves local writes to statement roots. Keep a recursive DCE
+	   sweep for raw subtrees and assignment operators built in place. *)
+	ctx.deep_sweep <- false;
 	let g = ctx.graph in
 	let bb_func,bb_exit = func ctx g.g_root tf t p in
 	ctx.entry <- bb_func;
