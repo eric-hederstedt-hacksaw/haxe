@@ -229,6 +229,39 @@ void __wrap_caml_memprof_scan_roots(scanning_action scan, scanning_action_flags 
 #endif
 }
 
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+static scan_roots_hook thread_roots;
+
+/* Finish scanning every stack before draining the second worklist.
+ * If another hook has been installed above us, leave it to the runtime. */
+static void scan_threads(scanning_action scan, scanning_action_flags flags, void *data, caml_domain_state *domain) {
+	thread_roots(scan, flags, data, domain);
+	if (flags == SCANNING_ONLY_YOUNG_VALUES && caml_domain_alone() && !caml_runtime_events_are_active()
+			&& atomic_load(&caml_scan_roots_hook) == scan_threads)
+		promote_pending(data, scan);
+}
+#endif
+
+extern value __real_caml_thread_initialize(value);
+
+value __wrap_caml_thread_initialize(value unit) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	int install = caml_domain_alone() && !atomic_load(&caml_scan_roots_hook);
+#endif
+	value result = __real_caml_thread_initialize(unit);
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	/* Only chain the initial systhreads hook, before other domains exist. */
+	if (install && !thread_roots) {
+		scan_roots_hook hook = atomic_load(&caml_scan_roots_hook);
+		if (hook) {
+			thread_roots = hook;
+			atomic_compare_exchange_strong(&caml_scan_roots_hook, &hook, scan_threads);
+		}
+	}
+#endif
+	return result;
+}
+
 extern value __real_caml_compare(value a, value b);
 extern value __real_caml_hash(value count, value limit, value seed, value v);
 extern value __real_caml_string_compare(value a, value b);
