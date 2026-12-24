@@ -1246,7 +1246,16 @@ module Purity = struct
 					with Exit ->
 						()
 
+	external prefetch_field : string -> field_kind -> metadata -> texpr option -> unit = "haxe_prefetch_purity_field" [@@noalloc]
+
+	let prefetch cf =
+		prefetch_field cf.cf_name cf.cf_kind cf.cf_meta cf.cf_expr
+
 	let apply_to_class c =
+		(* Warm the field data before building the graph. Read the lists and
+		   fields again during inference because lazy types can change them. *)
+		List.iter prefetch c.cl_ordered_fields;
+		List.iter prefetch c.cl_ordered_statics;
 		let prefix = s_type_path c.cl_path ^ "." in
 		List.iter (apply_to_field prefix false false c) c.cl_ordered_fields;
 		List.iter (apply_to_field prefix false true c) c.cl_ordered_statics;

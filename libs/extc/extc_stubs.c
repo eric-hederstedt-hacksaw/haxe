@@ -608,6 +608,18 @@ static inline void prefetch_block_value(value v) {
 }
 #endif
 
+CAMLprim value haxe_prefetch_purity_field(value name, value kind, value meta, value expr) {
+#if defined(__GNUC__) || defined(__clang__)
+	__builtin_prefetch((const void *)Hp_val(name));
+	__builtin_prefetch((const void *)Hp_val(kind));
+	if (Is_block(meta))
+		__builtin_prefetch((const void *)Hp_val(meta));
+	if (Is_block(expr))
+		__builtin_prefetch((const void *)Hp_val(expr));
+#endif
+	return Val_unit;
+}
+
 /* A dce_site is an ordinary variant. Its first argument is usually a
  * type, but can also be an immediate (e.g. a binary operator). */
 CAMLprim value haxe_prefetch_dce(value site, value earlier) {
