@@ -319,6 +319,12 @@ let spr ctx s =
 		Rbuffer.add_string ctx.buf s
 	end
 
+(* Fixed tokens never span lines. Keep dynamic strings on spr. *)
+let spr_token ctx s =
+	ctx.separator <- false;
+	advance_column ctx (String.length s);
+	Rbuffer.add_string ctx.buf s
+
 (* These tokens cannot contain line breaks. Write them without concatenating
    the surrounding punctuation or scanning the identifier a second time. *)
 let spr_delimited ctx c s =
@@ -562,10 +568,10 @@ let gen_constant ctx p = function
 	| TInt i -> spr_int ctx i
 	| TFloat s -> spr ctx s
 	| TString s -> spr_delimited ctx '"' (StringHelper.s_escape s)
-	| TBool b -> spr ctx (if b then "true" else "false")
-	| TNull -> spr ctx "null"
-	| TThis -> spr ctx (this ctx)
-	| TSuper -> assert (ctx.es_version >= 6); spr ctx "super"
+	| TBool b -> spr_token ctx (if b then "true" else "false")
+	| TNull -> spr_token ctx "null"
+	| TThis -> spr_token ctx (this ctx)
+	| TSuper -> assert (ctx.es_version >= 6); spr_token ctx "super"
 
 let print_deprecation_message = DeprecationCheck.warn_deprecation
 
@@ -816,13 +822,13 @@ and gen_expr_body ctx e =
 	| TUnop (op,flag,({eexpr = TField (x,f)} as fe)) when is_iterator_field_access f && is_dynamic_iterator ctx fe ->
 		(match flag with
 			| Prefix ->
-				spr ctx (Ast.s_unop op);
+				spr_token ctx (Ast.s_unop op);
 				gen_value ctx x;
 				print ctx ".%s" (field_name f)
 			| Postfix ->
 				gen_value ctx x;
 				print ctx ".%s" (field_name f);
-				spr ctx (Ast.s_unop op))
+				spr_token ctx (Ast.s_unop op))
 	| TField (x,FClosure (Some ({cl_path=[],"Array"},_), {cf_name="push"})) ->
 		(* see https://github.com/HaxeFoundation/haxe/issues/1997 *)
 		add_feature ctx "use.$arrayPush";
@@ -893,7 +899,7 @@ and gen_expr_body ctx e =
 		| None ->
 			spr ctx "return"
 		| Some e ->
-			spr ctx "return ";
+			spr_token ctx "return ";
 			gen_value ctx e);
 	| TBreak ->
 		if not ctx.in_loop then unsupported e.epos;
@@ -921,13 +927,13 @@ and gen_expr_body ctx e =
 		spr ctx "throw ";
 		gen_value ctx e;
 	| TVar (v,eo) ->
-		spr ctx (if ctx.es_version >= 6 then "let " else "var ");
+		spr_token ctx (if ctx.es_version >= 6 then "let " else "var ");
 		check_var_declaration v;
 		spr ctx (ident v.v_name);
 		begin match eo with
 			| None -> ()
 			| Some e ->
-				spr ctx " = ";
+				spr_token ctx " = ";
 				gen_value ctx e
 		end
 	| TNew ({ cl_path = [],"Array" },_,[]) ->
@@ -936,7 +942,7 @@ and gen_expr_body ctx e =
 		let apply,el = apply_args ~add_null_context:true ctx el in
 		(match c.cl_constructor with
 		| Some cf when Meta.has Meta.SelfCall cf.cf_meta -> ()
-		| _ -> spr ctx (if apply then "(new" else "new "));
+		| _ -> spr_token ctx (if apply then "(new" else "new "));
 		let cls = ctx.type_accessor (TClassDecl c) in
 		if apply then begin
 			print ctx "(Function.prototype.bind.apply(%s," cls;
@@ -949,7 +955,7 @@ and gen_expr_body ctx e =
 			spr ctx ")"
 		end;
 	| TIf (cond,e,eelse) ->
-		spr ctx "if";
+		spr_token ctx "if";
 		gen_value ctx cond;
 		spr ctx " ";
 		gen_expr ctx (mk_block e);
@@ -960,14 +966,14 @@ and gen_expr_body ctx e =
 			| TObjectDecl _ -> ctx.separator <- false
 			| _ -> ());
 			semicolon ctx;
-			spr ctx " else ";
+			spr_token ctx " else ";
 			gen_expr ctx (match e2.eexpr with | TIf _ -> e2 | _ -> mk_block e2));
 	| TUnop (op,Ast.Prefix,e) ->
-		spr ctx (Ast.s_unop op);
+		spr_token ctx (Ast.s_unop op);
 		gen_value ctx e
 	| TUnop (op,Ast.Postfix,e) ->
 		gen_value ctx e;
-		spr ctx (Ast.s_unop op)
+		spr_token ctx (Ast.s_unop op)
 	| TWhile (cond,e,Ast.NormalWhile) ->
 		let old_in_loop = ctx.in_loop in
 		ctx.in_loop <- true;
@@ -1114,7 +1120,7 @@ and gen_function ?(keyword="function") ctx f pos =
 	spr ctx keyword;
 	spr ctx "(";
 	spr ctx (String.concat "," args);
-	spr ctx ") ";
+	spr_token ctx ") ";
 	gen_expr ctx (fun_block ctx f pos);
 	ctx.in_value <- fst old;
 	ctx.in_loop <- snd old;
@@ -1166,10 +1172,11 @@ and open_value ctx pos =
 	)
 
 and gen_value ctx e =
+	let node = e.eexpr in
 	let mapping = add_mapping ctx e in
-	(match e.eexpr with
-	| TConst _
-	| TLocal _
+	(match node with
+	| TConst c -> gen_constant ctx e.epos c
+	| TLocal v -> spr ctx (ident v.v_name)
 	| TArray _
 	| TBinop _
 	| TField _
@@ -1236,7 +1243,7 @@ and gen_value ctx e =
 		gen_value ctx e;
 		spr ctx " : ";
 		(match eo with
-		| None -> spr ctx "null"
+		| None -> spr_token ctx "null"
 		| Some e -> gen_value ctx e);
 	| TSwitch (cond,cases,def) ->
 		let v = open_value ctx e.epos in
@@ -1308,7 +1315,7 @@ and gen_syntax ctx meth args pos =
 		begin
 			match args with
 			| [] when code = "this" ->
-				spr ctx (this ctx)
+				spr_token ctx (this ctx)
 			| _ ->
 				let rec reveal_expr expr =
 					match expr.eexpr with
