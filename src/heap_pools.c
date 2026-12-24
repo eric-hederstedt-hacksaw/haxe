@@ -142,8 +142,10 @@ struct promotion {
 };
 
 static inline int young_block(const struct promotion *gc, value v) {
-	/* Unsigned subtraction tests both strict bounds of Is_young. */
-	return (uintnat)v - gc->base < gc->span && Is_block(v);
+	/* Rotate the immediate bit to the top so a single unsigned
+	 * comparison rejects both integers and out-of-range pointers. */
+	uintnat delta = (uintnat)v - gc->base;
+	return (delta >> 1 | delta << 63) < gc->span;
 }
 
 static inline void promote_young(struct oldify_state *st, scanning_action scan, value v, volatile value *out,
@@ -155,7 +157,9 @@ static inline void promote_young(struct oldify_state *st, scanning_action scan, 
 			return;
 		}
 		mlsize_t size = Wosize_hd(hd);
-		value *slot = size > 0 && size < 8 && Tag_hd(hd) < Forcing_tag
+		/* Match oldify_one's ordinary blocks, including closures. */
+		tag_t tag = Tag_hd(hd);
+		value *slot = size > 0 && size < 8 && tag < Infix_tag && tag != Cont_tag
 			? try_pool_slot(gc->heap, size) : NULL;
 		if (CAMLunlikely(!slot)) {
 			/* Special tags, pool transitions and allocation failure. */
@@ -188,8 +192,10 @@ static inline void promote_young(struct oldify_state *st, scanning_action scan, 
 static void promote_pending(struct oldify_state *st, scanning_action scan) {
 	if (caml_minor_heaps_start >= caml_minor_heaps_end)
 		return;
-	const uintnat base = caml_minor_heaps_start + 1;
-	const struct promotion gc = { st->domain, st->domain->shared_heap, base, caml_minor_heaps_end - base };
+	/* First even address and number of even addresses strictly inside the reservation. */
+	const uintnat base = (caml_minor_heaps_start | 1) + 1;
+	const uintnat span = (caml_minor_heaps_end - base + 1) >> 1;
+	const struct promotion gc = { st->domain, st->domain->shared_heap, base, span };
 	while (st->todo_list) {
 		/* The original points to its copy. The copy holds the first
 		 * field and the next pending block until we scan the rest. */
