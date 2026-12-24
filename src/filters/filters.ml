@@ -106,7 +106,7 @@ module LocalStatic = struct
 		| TBlock el ->
 			prefetch_block el;
 			List.exists has_local_static el
-		| _ -> check_expr has_local_static e
+		| _ -> check_expr_inline has_local_static e
 
 	let run ctx e =
 		if not (has_local_static e) then e else
@@ -736,7 +736,7 @@ module ForRemap = struct
 		| TBlock el ->
 			prefetch_block el;
 			List.exists needs_remap_or_lazifier el
-		| _ -> check_expr needs_remap_or_lazifier e
+		| _ -> check_expr_inline needs_remap_or_lazifier e
 
 	let apply ctx e =
 		let rec loop e = match e.eexpr with

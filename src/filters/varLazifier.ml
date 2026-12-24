@@ -5,7 +5,7 @@ open Type
    the entire expression with foldmap when there are none. *)
 let rec has_extractor e = match e.eexpr with
 	| TVar({v_kind = VExtractorVariable},Some _) -> true
-	| _ -> check_expr has_extractor e
+	| _ -> check_expr_inline has_extractor e
 
 let apply com e =
 	if not (has_extractor e) then e else

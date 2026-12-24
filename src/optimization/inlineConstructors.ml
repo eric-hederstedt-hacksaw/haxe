@@ -118,7 +118,7 @@ let inline_constructors ctx original_e =
 		| TNew(c,_,_) when inlineable_ctor c ->
 			true
 		| _ ->
-			Type.check_expr check_for_ctors e
+			Type.check_expr_inline check_for_ctors e
 	in
 	if not (check_for_ctors original_e) then original_e else
 	let inline_objs = ref IntMap.empty in

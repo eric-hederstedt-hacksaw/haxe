@@ -156,7 +156,7 @@ let rec is_var_used v e =
 let rec contains_throw_or_try e =
 	match e.eexpr with
 	| TThrow _ | TTry _ -> true
-	| _ -> check_expr contains_throw_or_try e
+	| _ -> check_expr_inline contains_throw_or_try e
 
 (**
 	Check if expression represents an exception wrapped with `haxe.Exception.thrown`
