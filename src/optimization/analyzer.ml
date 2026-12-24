@@ -1092,6 +1092,7 @@ module Run = struct
 		List.iter (run_on_field com config c) cf.cf_overloads
 
 	let run_on_class com config c =
+		prefetch_field_exprs c;
 		let config = update_config_from_meta com config c.cl_meta in
 		let process_field stat cf = match cf.cf_kind with
 			| Var _ when not stat -> ()

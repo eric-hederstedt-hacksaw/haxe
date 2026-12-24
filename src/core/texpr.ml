@@ -9,6 +9,17 @@ open Error
 (* Use on the first walk of a cold body, not on every recursive rewrite. *)
 external prefetch_block : texpr list -> unit = "haxe_prefetch_block" [@@noalloc]
 
+external prefetch_field_expr : texpr -> texpr_expr -> unit = "haxe_prefetch_field_expr" [@@noalloc]
+
+(* Fetch the roots together before a pass walks each field in depth. *)
+let prefetch_field_exprs c =
+	let field cf = match cf.cf_expr with
+		| Some e -> prefetch_field_expr e e.eexpr
+		| None -> ()
+	in
+	List.iter field c.cl_ordered_fields;
+	List.iter field c.cl_ordered_statics
+
 (* Keep the list callbacks out of the dispatch so the analyzer can inline
    it in hot recursive walks. Other passes share iter and check_expr. *)
 let iter_pairs f pairs =

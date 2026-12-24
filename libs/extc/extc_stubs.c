@@ -620,6 +620,15 @@ CAMLprim value haxe_prefetch_purity_field(value name, value kind, value meta, va
 	return Val_unit;
 }
 
+CAMLprim value haxe_prefetch_field_expr(value e, value node) {
+#if defined(__GNUC__) || defined(__clang__)
+	prefetch_header(e);
+	if (Is_block(node))
+		prefetch_header(node);
+#endif
+	return Val_unit;
+}
+
 /* A dce_site is an ordinary variant. Its first argument is usually a
  * type, but can also be an immediate (e.g. a binary operator). */
 CAMLprim value haxe_prefetch_dce(value site, value earlier) {
