@@ -671,21 +671,25 @@ CAMLprim value haxe_prefetch_js_block(value el) {
 	return prefetch_expr_block(el, 1);
 }
 
-/* The snapshot contains texpr records in approximate generation order.
- * Fetch the records first, then their variants and source positions. */
+/* Fetch a small batch of saved texpr records at a time so they're still
+ * hot when we follow their variants and source positions. */
 CAMLprim value haxe_prefetch_js_field(value exprs) {
 #if defined(__GNUC__) || defined(__clang__)
+	const mlsize_t batch = 12;
 	mlsize_t n = Wosize_val(exprs);
-	for (mlsize_t i = 0; i < n; ++i)
-		prefetch_header(Field(exprs, i));
-	for (mlsize_t i = 0; i < n; ++i) {
-		value e = Field(exprs, i);
-		value node = Field(e, 0);
-		if (Is_block(node)) {
-			prefetch_header(node);
-			prefetch_neighbors(node, 128);
+	for (mlsize_t start = 0; start < n; start += batch) {
+		mlsize_t end = n - start < batch ? n : start + batch;
+		for (mlsize_t i = start; i < end; ++i)
+			prefetch_header(Field(exprs, i));
+		for (mlsize_t i = start; i < end; ++i) {
+			value e = Field(exprs, i);
+			value node = Field(e, 0);
+			if (Is_block(node)) {
+				prefetch_header(node);
+				prefetch_neighbors(node, 128);
+			}
+			prefetch_header(Field(e, 2));
 		}
-		prefetch_header(Field(e, 2));
 	}
 #endif
 	return Val_unit;

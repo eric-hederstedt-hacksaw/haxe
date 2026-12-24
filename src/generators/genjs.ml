@@ -201,15 +201,21 @@ let base64_digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 let rec write_vlq buf vlq =
 	let digit = vlq land 31 in
 	let next = vlq asr 5 in
-	Rbuffer.add_char buf (String.unsafe_get base64_digits (if next > 0 then digit lor 32 else digit));
-	if next > 0 then write_vlq buf next
+	if next > 0 then begin
+		Rbuffer.add_char buf (String.unsafe_get base64_digits (digit lor 32));
+		if next < 32 then Rbuffer.add_char buf (String.unsafe_get base64_digits next)
+		else write_vlq buf next
+	end else
+		Rbuffer.add_char buf (String.unsafe_get base64_digits digit)
+
+(* Single-digit VLQs for deltas -15 through 15, with the sign in bit 0. *)
+let single_digits = "fdbZXVTRPNLJHFDACEGIKMOQSUWYace"
 
 let[@inline] base64_vlq buf number =
-	let vlq = if number < 0 then ((-number) lsl 1) + 1 else number lsl 1 in
-	if vlq land 31 = vlq then
-		Rbuffer.add_char buf (String.unsafe_get base64_digits vlq)
+	if number >= -15 && number <= 15 then
+		Rbuffer.add_char buf (String.unsafe_get single_digits (number + 15))
 	else
-		write_vlq buf vlq
+		write_vlq buf (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
 
 let encode_mapping smap pos =
 	if smap.print_comma then
