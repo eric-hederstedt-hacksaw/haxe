@@ -32,7 +32,7 @@
 		(= %{env:LIB_PARAMS=} "")))
 	(action (progn
 		(copy heap_pools.c heap_stubs.c)
-		(write-file heap_flags.sexp "(-cclib -Wl,--wrap=caml_plat_mem_map,--wrap=caml_modify,--wrap=caml_compare,--wrap=caml_hash,--wrap=caml_string_compare,--wrap=caml_string_equal,--wrap=caml_shared_try_alloc,--wrap=caml_memprof_scan_roots,--wrap=caml_thread_initialize)")))
+		(write-file heap_flags.sexp "(-cclib -Wl,--wrap=caml_plat_mem_map,--wrap=caml_sweep,--wrap=caml_modify,--wrap=caml_compare,--wrap=caml_hash,--wrap=caml_string_compare,--wrap=caml_string_equal,--wrap=caml_shared_try_alloc,--wrap=caml_memprof_scan_roots,--wrap=caml_thread_initialize)")))
 )
 
 (rule

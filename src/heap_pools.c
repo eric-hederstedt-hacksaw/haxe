@@ -4,6 +4,7 @@
 #include <string.h>
 #include <caml/address_class.h>
 #include <caml/gc.h>
+#include <caml/major_gc.h>
 #include <caml/memprof.h>
 #include <caml/runtime_events.h>
 #include <caml/shared_heap.h>
@@ -20,6 +21,16 @@ static void __attribute__((constructor)) configure_heap_growth(void) {
 }
 #endif
 
+/* Track new mappings, not reused pools. Eviction or a different
+ * systhread merely means more work for the regular sweeper. */
+#define POOL_BATCH (2 * 1024 * 1024)
+struct pool_batch { uintnat start, cycle; };
+static _Thread_local struct pool_batch batches[512];
+
+static inline struct pool_batch *batch_for(uintnat address) {
+	return &batches[address / POOL_BATCH % (sizeof(batches) / sizeof(batches[0]))];
+}
+
 extern void *__real_caml_plat_mem_map(size_t size, int reserve_only);
 
 /*
@@ -31,15 +42,15 @@ extern void *__real_caml_plat_mem_map(size_t size, int reserve_only);
 void *__wrap_caml_plat_mem_map(size_t size, int reserve_only) {
 	static unsigned char *next;
 	static size_t left;
-	const size_t chunk = 2 * 1024 * 1024;
 	if (reserve_only || size != 32 * 1024)
 		return __real_caml_plat_mem_map(size, reserve_only);
 
 	if (!left) {
-		next = __real_caml_plat_mem_map(chunk, 0);
+		next = __real_caml_plat_mem_map(POOL_BATCH, 0);
 		if (!next)
 			return __real_caml_plat_mem_map(size, 0);
-		left = chunk;
+		*batch_for((uintnat)next) = (struct pool_batch){ (uintnat)next, caml_major_cycles_completed };
+		left = POOL_BATCH;
 	}
 	unsigned char *pool = next;
 	next += size;
@@ -87,6 +98,36 @@ struct caml_heap_state {
 	caml_domain_state *owner;
 	struct heap_stats stats;
 };
+
+extern intnat __real_caml_sweep(struct caml_heap_state *, intnat);
+
+/* All allocations start MARKED. At the next rotation they become
+ * UNMARKED, not GARBAGE. For a full pool wholly inside a new mapping
+ * the first sweep therefore only moves it back to full_pools. */
+intnat __wrap_caml_sweep(struct caml_heap_state *heap, intnat work) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	if (caml_domain_alone() && !caml_runtime_events_are_active() && !atomic_load(&caml_compactions_count)) {
+		while (work > 0 && heap->next_to_sweep < NUM_SIZECLASSES) {
+			unsigned int sz = heap->next_to_sweep;
+			struct pool *p = heap->unswept_full_pools[sz];
+			/* caml_sweep visits an available pool first, if any. */
+			if (!p || heap->unswept_avail_pools[sz])
+				break;
+			struct pool_batch *batch = batch_for((uintnat)p);
+			if (batch->cycle + 1 != caml_major_cycles_completed || !batch->start ||
+					(uintnat)p - batch->start > POOL_BATCH - Bsize_wsize(POOL_WSIZE))
+				break;
+			heap->unswept_full_pools[sz] = p->next;
+			p->next = heap->full_pools[sz];
+			heap->full_pools[sz] = p;
+			work -= POOL_WSIZE - POOL_HEADER_WSIZE - wastage_sizeclass[sz];
+		}
+		if (work <= 0)
+			return work;
+	}
+#endif
+	return __real_caml_sweep(heap, work);
+}
 
 extern value *__real_caml_shared_try_alloc(struct caml_heap_state *, mlsize_t, tag_t, reserved_t);
 
