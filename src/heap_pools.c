@@ -94,8 +94,7 @@ extern value *__real_caml_shared_try_alloc(struct caml_heap_state *, mlsize_t, t
 /* For payloads of 1–7 words the size class is the payload size and
  * there's no fragmentation. Only pop an existing free slot. Leave the
  * last slot to the runtime, which moves the pool onto its full list. */
-static inline value *try_pool_slot(struct caml_heap_state *heap, mlsize_t size, tag_t tag, reserved_t reserved) {
-	(void)reserved;
+static inline value *try_pool_slot(struct caml_heap_state *heap, mlsize_t size) {
 	if (size < 8) {
 		struct pool *pool = heap->avail_pools[size];
 		if (pool) {
@@ -105,7 +104,6 @@ static inline value *try_pool_slot(struct caml_heap_state *heap, mlsize_t size, 
 				pool->next_obj = next;
 				heap->stats.pool_live_blocks++;
 				heap->stats.pool_live_words += size + 1;
-				Hd_hp(p) = Make_header_with_reserved(size, tag, caml_global_heap_state.MARKED, reserved);
 				return p;
 			}
 		}
@@ -116,8 +114,11 @@ static inline value *try_pool_slot(struct caml_heap_state *heap, mlsize_t size, 
 
 value *__wrap_caml_shared_try_alloc(struct caml_heap_state *heap, mlsize_t size, tag_t tag, reserved_t reserved) {
 #if defined(FAST_HEAP) && !defined(CAML_INSTR)
-	value *p = try_pool_slot(heap, size, tag, reserved);
-	if (p) return p;
+	value *p = try_pool_slot(heap, size);
+	if (p) {
+		Hd_hp(p) = Make_header_with_reserved(size, tag, caml_global_heap_state.MARKED, reserved);
+		return p;
+	}
 #endif
 	return __real_caml_shared_try_alloc(heap, size, tag, reserved);
 }
@@ -155,12 +156,13 @@ static inline void promote_young(struct oldify_state *st, scanning_action scan, 
 		}
 		mlsize_t size = Wosize_hd(hd);
 		value *slot = size > 0 && size < 8 && Tag_hd(hd) < Forcing_tag
-			? try_pool_slot(gc->heap, size, Tag_hd(hd), Reserved_hd(hd)) : NULL;
+			? try_pool_slot(gc->heap, size) : NULL;
 		if (CAMLunlikely(!slot)) {
 			/* Special tags, pool transitions and allocation failure. */
 			scan(st, v, out);
 			return;
 		}
+		Hd_hp(slot) = Hd_with_color(hd, caml_global_heap_state.MARKED);
 		st->live_bytes += Bhsize_hd(hd);
 		gc->domain->allocated_words += Whsize_hd(hd);
 		value first = Field(v, 0);
@@ -195,12 +197,14 @@ static void promote_pending(struct oldify_state *st, scanning_action scan) {
 		value dst = Field(src, 0);
 		st->todo_list = Field(dst, 1);
 		mlsize_t size = Wosize_val(dst);
-		for (mlsize_t i = 0; i < size; ++i) {
-			value v = i ? Field(src, i) : Field(dst, 0);
+		const volatile value *in = Op_val(src);
+		volatile value *out = Op_val(dst);
+		for (mlsize_t i = 0; i < size; ++i, ++in, ++out) {
+			value v = i ? *in : *out;
 			if (young_block(&gc, v))
-				promote_young(st, scan, v, &Field(dst, i), &gc);
+				promote_young(st, scan, v, out, &gc);
 			else if (i)
-				Field(dst, i) = v;
+				*out = v;
 		}
 	}
 }
