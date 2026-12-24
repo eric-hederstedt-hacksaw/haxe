@@ -42,7 +42,7 @@ type dce = {
 	marked_core_types : metadata array;
 	track_tries : bool;
 	mutable has_try : bool;
-	mutable t_stack : t list;
+	mutable t_stack : t list ref;
 	mutable ts_stack : t list;
 	mutable features : (string,(tclass * tclass_field * bool) list) Hashtbl.t;
 }
@@ -264,10 +264,11 @@ and mark_args dce p = function
 
 (* No stack search or push for types with nothing left to mark. *)
 and mark_t dce p t =
+	let stack = dce.t_stack in
 	(* Look through resolved wrappers for the leaf checks, but keep the
 	   original type on the stack when descending into other types. *)
 	let leaf = match t with
-		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t} when dce.t_stack = [] -> t
+		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t} when !stack = [] -> t
 		| _ -> t
 	in
 	match leaf with
@@ -275,9 +276,9 @@ and mark_t dce p t =
 	| TInst(c,[]) when Meta.has Meta.Used c.cl_meta -> ()
 	| TEnum(e,[]) when Meta.has Meta.Used e.e_meta -> ()
 	| TAbstract(a,[]) when mark_core_type dce a -> ()
-	| _ when on_stack t dce.t_stack -> ()
+	| _ when on_stack t !stack -> ()
 	| _ ->
-		dce.t_stack <- t :: dce.t_stack;
+		stack := t :: !stack;
 		begin match follow t with
 		| TInst({cl_kind = KTypeParameter tl} as c,pl) ->
 			if not (Meta.has Meta.Used c.cl_meta) then begin
@@ -307,7 +308,7 @@ and mark_t dce p t =
 				mark_t dce p (Abstract.get_underlying_type a pl)
 		| TLazy _ | TDynamic _ | TType _ | TAnon _ | TMono _ -> ()
 		end;
-		dce.t_stack <- List.tl dce.t_stack
+		stack := List.tl !stack
 
 let mark_mt dce mt = match mt with
 	| TClassDecl c ->
@@ -885,6 +886,9 @@ let mark dce =
 		match dce.added_fields with
 		| [] -> ()
 		| cfl ->
+			(* Keep the frequently updated stack head in the minor heap for
+			   each batch, preserving entries left by caught typing errors. *)
+			dce.t_stack <- ref !(dce.t_stack);
 			dce.added_fields <- [];
 			(* extend to dependent (= overriding/implementing) class fields *)
 			List.iter (fun (c,cf,stat) -> mark_dependent_fields dce c cf.cf_name stat) cfl;
@@ -1002,7 +1006,7 @@ let run ~track_tries com main mode =
 		marked_core_types = Array.make 64 [];
 		track_tries;
 		has_try = false;
-		t_stack = [];
+		t_stack = ref [];
 		ts_stack = [];
 		features = Hashtbl.create 0;
 		curclass = null_class;
