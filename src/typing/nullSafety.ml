@@ -578,7 +578,7 @@ class immediate_execution =
 class safety_scope (mode:safety_mode) (scope_type:scope_type) (safe_locals:(safety_subject,texpr) Hashtbl.t) (never_safe:(safety_subject,texpr) Hashtbl.t) =
 	object (self)
 		(** Local vars declared in current scope *)
-		val declarations = Hashtbl.create 100
+		val declarations = Hashtbl.create 0
 		method get_safe_locals = safe_locals
 		method get_never_safe = never_safe
 		method get_type = scope_type
@@ -717,12 +717,12 @@ class safety_scope (mode:safety_mode) (scope_type:scope_type) (safe_locals:(safe
 *)
 class local_safety (mode:safety_mode) =
 	object (self)
-		val mutable scopes = [new safety_scope mode STNormal (Hashtbl.create 100) (Hashtbl.create 100)]
+		val mutable scopes = [new safety_scope mode STNormal (Hashtbl.create 100) (Hashtbl.create 0)]
 		(**
 			Drop collected data
 		*)
 		method clear =
-			scopes <- [new safety_scope mode STNormal (Hashtbl.create 100) (Hashtbl.create 100)]
+			scopes <- [new safety_scope mode STNormal (Hashtbl.create 100) (Hashtbl.create 0)]
 		(**
 			Get the latest created scope.
 		*)
@@ -734,7 +734,9 @@ class local_safety (mode:safety_mode) =
 			Get a copy of hashtable, which stores currently safe locals
 		*)
 		method get_safe_locals_copy =
-			Hashtbl.copy (self#get_current_scope#get_safe_locals)
+			let locals = self#get_current_scope#get_safe_locals in
+			(* Only populated snapshots need to preserve the traversal order. *)
+			if Hashtbl.length locals = 0 then Hashtbl.create ~random:false 0 else Hashtbl.copy locals
 		(**
 			Remove locals, which don't exist in `sample`, from safety.
 		*)
@@ -748,7 +750,7 @@ class local_safety (mode:safety_mode) =
 				if immediate_execution || mode = SMLoose then
 					new safety_scope mode STImmediateClosure self#get_current_scope#get_safe_locals self#get_current_scope#get_never_safe
 				else
-					new safety_scope mode STClosure (Hashtbl.create 100) (Hashtbl.create 100)
+					new safety_scope mode STClosure (Hashtbl.create 100) (Hashtbl.create 0)
 			in
 			scopes <- scope :: scopes;
 			List.iter (fun (v, _) -> scope#declare_var v) fn.tf_args
