@@ -132,29 +132,43 @@ struct oldify_state {
 	caml_domain_state *domain;
 };
 
-static inline void promote_young(struct oldify_state *st, scanning_action scan, value v, volatile value *out) {
+/* The domain, its heap and the minor heap reservation are fixed for the
+ * duration of this stop-the-world scan, including calls to oldify_one. */
+struct promotion {
+	caml_domain_state *domain;
+	struct caml_heap_state *heap;
+	uintnat base, span;
+};
+
+static inline int young_block(const struct promotion *gc, value v) {
+	/* Unsigned subtraction tests both strict bounds of Is_young. */
+	return (uintnat)v - gc->base < gc->span && Is_block(v);
+}
+
+static inline void promote_young(struct oldify_state *st, scanning_action scan, value v, volatile value *out,
+		const struct promotion *gc) {
 	do {
 		header_t hd = atomic_load_explicit(Hp_atomic_val(v), memory_order_acquire);
-		if (!hd) {
+		if (CAMLunlikely(!hd)) {
 			*out = Field(v, 0);
 			return;
 		}
 		mlsize_t size = Wosize_hd(hd);
-		value *slot = size && Tag_hd(hd) < Forcing_tag
-			? try_pool_slot(st->domain->shared_heap, size, Tag_hd(hd), Reserved_hd(hd)) : NULL;
-		if (!slot) {
+		value *slot = size > 0 && size < 8 && Tag_hd(hd) < Forcing_tag
+			? try_pool_slot(gc->heap, size, Tag_hd(hd), Reserved_hd(hd)) : NULL;
+		if (CAMLunlikely(!slot)) {
 			/* Special tags, pool transitions and allocation failure. */
 			scan(st, v, out);
 			return;
 		}
 		st->live_bytes += Bhsize_hd(hd);
-		st->domain->allocated_words += Whsize_hd(hd);
+		gc->domain->allocated_words += Whsize_hd(hd);
 		value first = Field(v, 0);
 		value copy = Val_hp(slot);
 		*Hp_val(v) = 0;
 		Field(v, 0) = copy;
 		*out = copy;
-		if (size > 1) {
+		if (CAMLlikely(size > 1)) {
 			__builtin_prefetch((const void *)((uintnat)v - 128));
 			__builtin_prefetch((const void *)((uintnat)v + 128));
 			Field(copy, 0) = first;
@@ -165,11 +179,15 @@ static inline void promote_young(struct oldify_state *st, scanning_action scan, 
 		/* One-word blocks have no space for a link. Follow them now. */
 		v = first;
 		out = Op_val(copy);
-	} while (Is_block_and_young(v));
+	} while (young_block(gc, v));
 	*out = v;
 }
 
 static void promote_pending(struct oldify_state *st, scanning_action scan) {
+	if (caml_minor_heaps_start >= caml_minor_heaps_end)
+		return;
+	const uintnat base = caml_minor_heaps_start + 1;
+	const struct promotion gc = { st->domain, st->domain->shared_heap, base, caml_minor_heaps_end - base };
 	while (st->todo_list) {
 		/* The original points to its copy. The copy holds the first
 		 * field and the next pending block until we scan the rest. */
@@ -179,8 +197,8 @@ static void promote_pending(struct oldify_state *st, scanning_action scan) {
 		mlsize_t size = Wosize_val(dst);
 		for (mlsize_t i = 0; i < size; ++i) {
 			value v = i ? Field(src, i) : Field(dst, 0);
-			if (Is_block_and_young(v))
-				promote_young(st, scan, v, &Field(dst, i));
+			if (young_block(&gc, v))
+				promote_young(st, scan, v, &Field(dst, i), &gc);
 			else if (i)
 				Field(dst, i) = v;
 		}
