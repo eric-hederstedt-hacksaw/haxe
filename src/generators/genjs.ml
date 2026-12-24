@@ -535,8 +535,25 @@ let is_dynamic_iterator ctx e =
 	| _ ->
 		false
 
+let rec write_digits buf n =
+	let len = if n < 10 then 0 else write_digits buf (n / 10) in
+	Rbuffer.add_char buf (Char.chr (Char.code '0' + n mod 10));
+	len + 1
+
+let spr_int ctx i =
+	(* The magnitude of Int32.min_int must fit in a native OCaml int. *)
+	if Sys.word_size <> 64 then
+		spr ctx (Int32.to_string i)
+	else begin
+		ctx.separator <- false;
+		let n = Int32.to_int i in
+		if n < 0 then Rbuffer.add_char ctx.buf '-';
+		let len = write_digits ctx.buf (abs n) in
+		advance_column ctx (if n < 0 then len + 1 else len)
+	end
+
 let gen_constant ctx p = function
-	| TInt i -> spr ctx (Int32.to_string i)
+	| TInt i -> spr_int ctx i
 	| TFloat s -> spr ctx s
 	| TString s -> spr_delimited ctx '"' (StringHelper.s_escape s)
 	| TBool b -> spr ctx (if b then "true" else "false")
