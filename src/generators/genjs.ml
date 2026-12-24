@@ -100,12 +100,23 @@ let s_path ctx ((_,name) as path) =
 		ctx.paths.(i) <- Some (path,s);
 		s
 
-module Keywords = Hashtbl.Make(struct
-	type t = string
-	let equal = String.equal
-	(* These small, fixed sets rarely share both length and initial. *)
-	let hash s = if String.length s = 0 then 0 else (String.length s lsl 5) + Char.code s.[0]
-end)
+(* Both keyword sets are small. Index nonempty names by length and
+   initial, and check the full spelling only in occupied buckets. *)
+module Keywords = struct
+	let create n = Array.make n []
+	let reset h = Array.fill h 0 (Array.length h) []
+	let slot h s =
+		((String.length s lsl 5) lxor Char.code s.[0]) land (Array.length h - 1)
+
+	let rec contains s = function
+		| [] -> false
+		| x :: xs -> String.equal s x || contains s xs
+
+	let mem h s = contains s h.(slot h s)
+	let add h s =
+		let i = slot h s in
+		if not (contains s h.(i)) then h.(i) <- s :: h.(i)
+end
 
 let kwds = Keywords.create 512
 let is_keyword s = String.length s >= 2 && Keywords.mem kwds s
@@ -132,13 +143,13 @@ let setup_kwds com =
 	Keywords.reset kwds;
 	let es_version = get_es_version com in
 	let lst = if es_version >= 5 then es5kwds else es3kwds in
-	List.iter (fun s -> Keywords.add kwds s ()) lst
+	List.iter (Keywords.add kwds) lst
 
 (* Identifiers Haxe reserves to make the JS output cleaner. These can still be used in untyped code (TLocal),
    but are escaped upon declaration. *)
 let kwds2 =
 	let h = Keywords.create 256 in
-	List.iter (fun s -> Keywords.add h s ()) [
+	List.iter (Keywords.add h) [
 		(* https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects *)
 		"Infinity"; "NaN"; "decodeURI"; "decodeURIComponent"; "encodeURI"; "encodeURIComponent";
 		"escape"; "eval"; "isFinite"; "isNaN"; "parseFloat"; "parseInt"; "undefined"; "unescape";
@@ -2172,7 +2183,7 @@ let generate com =
 
 	if nodejs then
 		(* Add node globals to pseudo-keywords, so they are not shadowed by local vars *)
-		List.iter (fun s -> Keywords.replace kwds2 s ()) [ "global"; "process"; "__filename"; "__dirname"; "module" ];
+		List.iter (Keywords.add kwds2) [ "global"; "process"; "__filename"; "__dirname"; "module" ];
 
 	if (anyExposed && ((Common.defined com Define.ShallowExpose) || not ctx.js_modern)) then (
 		print ctx "var %s = %s" (fst var_exports) (snd var_exports);
