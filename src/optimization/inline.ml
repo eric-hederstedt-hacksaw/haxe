@@ -298,10 +298,21 @@ module InlineLocals = struct
 	let create () =
 		if Hashtbl.is_randomized () then Table (Hashtbl.create 0) else Empty
 
-	let rec find locals id = match locals with
+	(* A caller's local is often absent. Returning the list node lets
+	   mapping avoid raising on misses and boxing hits in small inlines. *)
+	let rec lookup locals id = match locals with
+		| Pair(a,b,_,_,rest) when id <> a && id <> b -> lookup rest id
+		| _ -> locals
+
+	let find locals id = match lookup locals id with
 		| Empty -> raise Not_found
-		| Pair(a,b,x,_,rest) -> if id = a || id = b then x else find rest id
+		| Pair(_,_,x,_,_) -> x
 		| Table h -> Hashtbl.find h id
+
+	let find_opt locals id = match lookup locals id with
+		| Empty -> None
+		| Pair(_,_,x,_,_) -> Some x
+		| Table h -> Hashtbl.find_opt h id
 
 	let insert h a b x =
 		Hashtbl.add h a x;
@@ -322,6 +333,20 @@ module InlineLocals = struct
 		| Pair(_,_,_,n,_) -> Pair(a,b,x,n + 1,locals)
 		| Empty -> Pair(a,b,x,1,locals)
 end
+
+let map_bound map_expr map_type v i =
+	(* The original variable and its replacement share an entry,
+	   but each type must be mapped once, before visiting v_extra. *)
+	let bit = if i.i_subst.v_id = v.v_id then 1 else 2 in
+	if i.i_mapped land bit = 0 then begin
+		i.i_mapped <- i.i_mapped lor bit;
+		v.v_type <- map_type v.v_type;
+		match v.v_extra with
+		| Some ({v_expr = Some e} as ve) ->
+			v.v_extra <- Some(var_extra ve.v_params (Some (map_expr e)));
+		| _ ->
+			()
+	end
 
 class inline_state ctx ethis params cf f p = object(self)
 	val mutable locals = InlineLocals.create()
@@ -350,9 +375,9 @@ class inline_state ctx ethis params cf f p = object(self)
 	method might_be_affected e = (fst checker) e
 
 	method declare v =
-		try
-			InlineLocals.find locals v.v_id
-		with Not_found ->
+		match InlineLocals.find_opt locals v.v_id with
+		| Some l -> l
+		| None ->
 			let name = Option.default v.v_name (get_meta_string v.v_meta Meta.RealPath) in
 			let v' = alloc_var (match v.v_kind with VUser _ -> VInlined | k -> k) name v.v_type v.v_pos in
 			v'.v_extra <- v.v_extra;
@@ -623,20 +648,13 @@ class inline_state ctx ethis params cf f p = object(self)
 			| _ -> unify_func());
 		end;
 		let map_var map_expr map_type v =
-			begin match InlineLocals.find locals v.v_id with
-			| exception Not_found -> ()
-			| i ->
-				(* The original variable and its replacement share an entry,
-				   but each type must be mapped once, before visiting v_extra. *)
-				let bit = if i.i_subst.v_id = v.v_id then 1 else 2 in
-				if i.i_mapped land bit = 0 then begin
-					i.i_mapped <- i.i_mapped lor bit;
-					v.v_type <- map_type v.v_type;
-					match v.v_extra with
-					| Some ({v_expr = Some e} as ve) ->
-						v.v_extra <- Some(var_extra ve.v_params (Some (map_expr e)));
-					| _ ->
-						()
+			begin match InlineLocals.lookup locals v.v_id with
+			| Empty -> ()
+			| Pair(_,_,i,_,_) -> map_bound map_expr map_type v i
+			| Table h ->
+				begin match Hashtbl.find h v.v_id with
+				| exception Not_found -> ()
+				| i -> map_bound map_expr map_type v i
 				end
 			end;
 			v
