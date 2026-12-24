@@ -88,7 +88,7 @@ module Ssa = struct
 			reaching_def r.vi_reaching_def
 		| current -> current
 
-	let read_var g v use =
+	let[@inline] read_var g v use =
 		let vi = get_var_info g v in
 		let def = reaching_def vi.vi_reaching_def in
 		if def != vi.vi_reaching_def then vi.vi_reaching_def <- def;
@@ -127,7 +127,7 @@ module Ssa = struct
 		ExprArray.mapi_in_place loop bb.bb_phi
 
 	let rename g =
-		let write_var v ((bb,_) as use) =
+		let[@inline] write_var v ((bb,_) as use) =
 			let vi = get_var_info g v in
 			let def = reaching_def vi.vi_reaching_def in
 			let v' = alloc_var v.v_kind v.v_name v.v_type v.v_pos in
@@ -162,14 +162,18 @@ module Ssa = struct
 			in
 			loop e
 		in
+		let[@inline] rename_all bb (a:ExprArray.t) phi =
+			for i = 0 to a.length - 1 do
+				let loc = if phi then LUPhi i else LUEl i in
+				a.data.(i) <- rename_expr bb loc a.data.(i)
+			done
+		in
 		let update = update_phi g in
 		iter_dom_tree g (fun bb ->
 			add_block_flag bb FlagRenamed;
-			if bb.bb_phi.length <> 0 then
-				ExprArray.mapi_in_place (fun i e -> rename_expr bb (LUPhi i) e) bb.bb_phi;
-			if bb.bb_el.length <> 0 then
-				ExprArray.mapi_in_place (fun i e -> rename_expr bb (LUEl i) e) bb.bb_el;
-			bb.bb_terminator <- terminator_map (rename_expr bb LUTerm) bb.bb_terminator;
+			rename_all bb bb.bb_phi true;
+			rename_all bb bb.bb_el false;
+			bb.bb_terminator <- terminator_map (fun e -> rename_expr bb LUTerm e) bb.bb_terminator;
 			List.iter update bb.bb_outgoing
 		)
 
@@ -352,14 +356,16 @@ module ConstPropagation = struct
 	let wrap p = function
 		| Const ct -> mk (TConst ct) t_dynamic null_pos
 		| Null t -> mk (TConst TNull) t p
-		| _ -> raise Exit
+		| _ -> raise_notrace Exit
 
 	let unwrap e = match e.eexpr with
 		| TConst ct -> Const ct
-		| _ -> raise Exit
+		| _ -> raise_notrace Exit
 
 	let transfer ctx cells =
-		let rec eval e =
+		(* Only tail positions can return Bottom instead of raising Exit.
+		   A failed operand must still abort its enclosing evaluation. *)
+		let rec eval outer e =
 			match e.eexpr with
 			| TConst (TSuper | TThis) ->
 				Bottom
@@ -375,74 +381,79 @@ module ConstPropagation = struct
 				else
 					get_cell cells v
 			| TBinop(OpAssign,_,e2) ->
-				eval e2
+				eval outer e2
 			| TBinop(op,e1,e2) ->
-				let cl1 = eval e1 in
-				let cl2 = eval e2 in
+				let cl1 = eval false e1 in
+				let cl2 = eval false e2 in
+				if outer && (cl1 == Bottom || cl1 == Top || cl2 == Bottom || cl2 == Top) then Bottom else
 				let e1 = wrap e.epos cl1 in
 				let e2 = wrap e.epos cl2 in
 				let e = {e with eexpr = TBinop(op,e1,e2)} in
 				let e' = optimize_binop e op e1 e2 in
 				if e != e' then
-					eval e'
+					eval outer e'
 				else
 					unwrap e'
 			| TUnop(op,flag,e1) ->
-				let cl1 = eval e1 in
+				let cl1 = eval false e1 in
+				if outer && (cl1 == Bottom || cl1 == Top) then Bottom else
 				let e1 = wrap e.epos cl1 in
 				let e = {e with eexpr = TUnop(op,flag,e1)} in
 				let e' = optimize_unop e op flag e1 in
 				if e != e' then
-					eval e'
+					eval outer e'
 				else
 					unwrap e'
 			| TField(_,FEnum(_,ef)) ->
 				EnumValue(ef.ef_index,[])
 			| TCall({eexpr = TField(_,FEnum(_,ef))},el) ->
-				let cll = List.map (fun e -> try eval e with Exit -> Bottom) el in
+				let cll = List.map root el in
 				EnumValue(ef.ef_index,cll)
 			| TEnumParameter(e1,_,i) ->
-				begin match eval e1 with
-					| EnumValue(_,el) -> (try List.nth el i with Failure _ -> raise Exit)
-					| _ -> raise Exit
+				begin match eval false e1 with
+					| EnumValue(_,el) -> (try List.nth el i with Failure _ -> raise_notrace Exit)
+					| _ -> raise_notrace Exit
 				end;
 			| TEnumIndex e1 ->
-				begin match eval e1 with
+				begin match eval false e1 with
 					| EnumValue(i,_) -> Const (TInt (Int32.of_int i))
-					| _ -> raise Exit
+					| _ -> raise_notrace Exit
 				end;
 			| TCall ({ eexpr = TField (_,FStatic({cl_path=[],"Type"} as c,({cf_name="enumIndex"} as cf)))},[e1]) when ctx.com.platform = Eval ->
-				begin match follow e1.etype,eval e1 with
+				begin match follow e1.etype,eval false e1 with
 					| TEnum _,EnumValue(i,_) -> Const (TInt (Int32.of_int i))
 					| _,e1 ->
 						begin match Inline.api_inline2 ctx.com c cf.cf_name [wrap e.epos e1] e.epos with
-							| None -> raise Exit
-							| Some e -> eval e
+							| None -> raise_notrace Exit
+							| Some e -> eval outer e
 						end
 				end
 			| TCall ({ eexpr = TField (_,FStatic(c,cf))},el) ->
-				let el = List.map eval el in
+				let el = List.map eval_arg el in
 				let el = List.map (wrap e.epos) el in
 				begin match Inline.api_inline2 ctx.com c cf.cf_name el e.epos with
-					| None -> raise Exit
-					| Some e -> eval e
+					| None -> raise_notrace Exit
+					| Some e -> eval outer e
 				end
 			| TParenthesis e1 | TMeta(_,e1) | TCast(e1,None) ->
-				eval e1
+				eval outer e1
 			| _ ->
-				let e1 = match ctx.com.platform,e.eexpr with
-					| Js,TArray(e1,{eexpr = TConst(TInt i)}) when Int32.to_int i = 1 && Define.defined ctx.com.defines Define.JsEnumsAsArrays -> e1
-					| Js,TField(e1,FDynamic "_hx_index") when not (Define.defined ctx.com.defines Define.JsEnumsAsArrays) -> e1
-					| Cpp,TCall({eexpr = TField(e1,FDynamic "__Index")},[]) -> e1
-					| Neko,TField(e1,FDynamic "index") -> e1
-					| _ -> raise Exit
+				let enum_index e1 =
+					match follow e1.etype,eval false e1 with
+						| TEnum _,EnumValue(i,_) -> Const (TInt (Int32.of_int i))
+						| _ -> raise_notrace Exit
 				in
-				begin match follow e1.etype,eval e1 with
-					| TEnum _,EnumValue(i,_) -> Const (TInt (Int32.of_int i))
-					| _ -> raise Exit
+				begin match ctx.com.platform,e.eexpr with
+					| Js,TArray(e1,{eexpr = TConst(TInt i)}) when Int32.to_int i = 1 && Define.defined ctx.com.defines Define.JsEnumsAsArrays -> enum_index e1
+					| Js,TField(e1,FDynamic "_hx_index") when not (Define.defined ctx.com.defines Define.JsEnumsAsArrays) -> enum_index e1
+					| Cpp,TCall({eexpr = TField(e1,FDynamic "__Index")},[]) -> enum_index e1
+					| Neko,TField(e1,FDynamic "index") -> enum_index e1
+					| _ -> if outer then Bottom else raise_notrace Exit
 				end
+		and eval_arg e = eval false e
+		and root e = try eval true e with Exit -> Bottom
 		in
-		(fun e -> try eval e with Exit -> Bottom)
+		root
 
 	let commit ctx cells =
 		let inline fallback e v = match get_cell cells v with
