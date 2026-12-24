@@ -166,7 +166,7 @@ module TokenCache = struct
 	(* Keep the complete history for syntax recovery and conditional parsing.
 	   Grow in small chunks so that appending tokens neither copies the history
 	   nor writes each new token into a major-heap array. *)
-	let chunk_size = 128
+	let chunk_size = 128 (* power of two for the mask in add *)
 
 	type t = {
 		chunks : (token * pos) array DynArray.t;
@@ -177,9 +177,9 @@ module TokenCache = struct
 	let create () = { chunks = DynArray.create(); current = [||]; length = 0 }
 	let cache = ref (create ())
 
-	let add token =
+	let[@inline] add token =
 		let c = !cache in
-		let i = c.length mod chunk_size in
+		let i = c.length land (chunk_size - 1) in
 		if i = 0 then begin
 			c.current <- Array.make chunk_size token;
 			DynArray.add c.chunks c.current

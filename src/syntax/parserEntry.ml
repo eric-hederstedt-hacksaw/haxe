@@ -356,7 +356,11 @@ let parse entry ctx code file =
 
 	in
 	let s = Stream.from (fun _ ->
-		let t = next_token() in
+		(* Only comments and directives need preprocessing. *)
+		let t = match Lexer.token code with
+			| (Comment _ | CommentLine _ | Sharp _),_ as t -> process_token t
+			| t -> t
+		in
 		TokenCache.add t;
 		Some t
 	) in
