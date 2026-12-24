@@ -230,14 +230,24 @@ let reduce_expr e =
 	| _ ->
 		e
 
+external prefetch_access : texpr -> tfield_access -> unit = "haxe_prefetch_field_expr" [@@noalloc]
+
 let map_and_sanitize ?(on_break=ignore) com reduce =
 	let rec loop e = match e.eexpr with
 		| TConst TNull -> sanitize_expr com e
 		| TBreak -> on_break (); e
 		| TConst _ | TLocal _ | TTypeExpr _ | TIdent _ | TContinue -> e
 		| _ ->
-			(match e.eexpr with TBlock el -> prefetch_block el | _ -> ());
-			sanitize_expr com (reduce loop (Type.map_expr_inline loop e))
+			begin match e.eexpr with
+			| TField(receiver,fa) -> prefetch_access receiver fa
+			| TBlock el -> prefetch_block el
+			| _ -> ()
+			end;
+			let e = Type.map_expr_inline loop e in
+			match e.eexpr with
+			(* Neither reducer changes fields. Check precedence on the mapped receiver. *)
+			| TField (receiver,_) when not (need_parent receiver) -> e
+			| _ -> sanitize_expr com (reduce loop e)
 	in
 	loop
 
