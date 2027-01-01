@@ -360,7 +360,7 @@ let reduce_control_flow com e = match e.eexpr with
 
 let inline_stack = new_rec_stack()
 
-let reduce_node ctx loop e =
+let reduce_node on_inline ctx loop e =
 	match e.eexpr with
 	| TCall(e1,el) ->
 		begin match Texpr.skip e1 with
@@ -371,7 +371,7 @@ let reduce_node ctx loop e =
 				let inl = (try type_inline ctx cf func ethis el rt None e.epos ~self_calling_closure:true false with Error (Custom _,_,_) -> None) in
 				(match inl with
 				| None -> e
-				| Some e -> loop e)
+				| Some e -> on_inline (); loop e)
 			| {eexpr = TField(ef,(FStatic(cl,cf) | FInstance(cl,_,cf)))} when needs_inline ctx (Some cl) cf && not (rec_stack_memq cf inline_stack) ->
 				begin match cf.cf_expr with
 				| Some {eexpr = TFunction tf} ->
@@ -381,6 +381,7 @@ let reduce_node ctx loop e =
 					(match inl with
 					| None -> e
 					| Some e ->
+						on_inline ();
 						rec_stack_default inline_stack cf (fun cf' -> cf' == cf) (fun () -> loop e) e)
 				| _ ->
 					e
@@ -388,20 +389,20 @@ let reduce_node ctx loop e =
 			| { eexpr = TField ({ eexpr = TTypeExpr (TClassDecl c) },field) } ->
 				(match api_inline ctx c (field_name field) el e.epos with
 				| None -> e
-				| Some e -> loop e)
+				| Some e -> on_inline (); loop e)
 			| _ ->
 				e
 		end
 	| _ ->
 		reduce_expr (reduce_control_flow ctx.com e)
 
-let reduce_loop ctx = map_and_sanitize ctx.com (reduce_node ctx)
+let reduce_loop ?(on_inline=ignore) ctx = map_and_sanitize ctx.com (reduce_node on_inline ctx)
 
-let reduce_expression ctx e =
+let reduce_expression ?(on_inline=ignore) ctx e =
 	if ctx.com.foptimize then
 		(* We go through rec_stack_default here so that the current field is on inline_stack. This prevents self-recursive
 		   inlining (#7569). *)
-		rec_stack_default inline_stack ctx.curfield (fun cf' -> cf' == ctx.curfield) (fun () -> reduce_loop ctx e) e
+		rec_stack_default inline_stack ctx.curfield (fun cf' -> cf' == ctx.curfield) (fun () -> reduce_loop ~on_inline ctx e) e
 	else
 		e
 

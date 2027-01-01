@@ -336,7 +336,61 @@ type expression_checks = {
 	mutable type_value : bool;
 	mutable field : tclass_field;
 	mutable possible_tre : bool;
+	mutable may_throw : bool;
+	mutable may_construct : bool;
+	mutable may_write : bool;
+	mutable seen_function : bool;
 }
+
+(* A negative scan establishes both that there are no static locals
+   and that return repair would only collect the three checks below.
+   Never force a type before static promotion. *)
+let needs_return_passes checks =
+	let rec uncertain depth is_return t =
+		depth = 0 || match t with
+		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t}
+		| TAbstract({a_path = [],"Null"},[t]) -> uncertain (depth - 1) is_return t
+		| TLazy _ | TType _ -> true
+		| _ -> is_return && t == t_dynamic
+	in
+	let uncertain = uncertain 32 in
+	(* map_expr_list copies the suffix of a long list even on identity. *)
+	let long l = List.compare_length_with l Texpr.map_expr_list_limit > 0 in
+	let rec scan e = match e.eexpr with
+		| TLocal v -> has_var_flag v VStatic
+		| TVar(v,eo) ->
+			if has_var_flag v VStatic then true else
+			(match eo with None -> checks.uninitialized <- true; false | Some e -> scan e)
+		| TTypeExpr (TClassDecl _) -> checks.type_value <- true; false
+		| TField({eexpr = TTypeExpr _},_) -> false
+		| TFunction fn ->
+			if checks.seen_function then checks.may_write <- true;
+			checks.seen_function <- true;
+			uncertain false fn.tf_type || scan fn.tf_expr
+		| TReturn (Some e) -> uncertain true e.etype || scan e
+		| TCall(e,el) ->
+			(match e.eexpr with
+			| TLocal _ -> checks.possible_tre <- true
+			| TField(_,FStatic(_,cf)) when cf == checks.field -> checks.possible_tre <- true
+			| _ -> ());
+			scan e || scan_list el
+		| TBlock el -> prefetch_block el; scan_list el
+		| TArrayDecl el | TNew(_,_,el) -> checks.may_construct <- true; scan_list el
+		| TBinop((OpAssign | OpAssignOp _),lhs,_) | TUnop((Increment | Decrement),_,lhs) ->
+			(match lhs.eexpr with TField _ | TArray _ -> () | _ -> checks.may_write <- true);
+			check_expr scan e
+		| TThrow _ -> checks.may_throw <- true; check_expr scan e
+		| TTry(_,l) -> checks.may_throw <- true; long l || check_expr scan e
+		| TObjectDecl l -> checks.may_construct <- true; long l || check_expr scan e
+		| TSwitch(_,l,_) ->
+			long l || List.exists (fun (el,_) -> long el) l || check_expr scan e
+		| _ -> check_expr_inline scan e
+	and scan_list el = loop Texpr.map_expr_list_limit el
+	and loop depth = function
+		| [] -> false
+		| e :: el -> depth = 0 || scan e || loop (depth - 1) el
+	in
+	scan
 
 let rec fix_return_dynamic_from_void_function checks return_is_void =
 	let rec loop e = match e.eexpr with
@@ -1070,24 +1124,54 @@ let run ?(save_state=true) tctx main before_destruction =
 	List.iter (run_expression_filters (timer_label detail_times ["expr 0"]) tctx filters) new_types;
 	(* Collect the prerequisites for the next three checks while fixing
 	   returns. Keep the checks in order so diagnostics are unchanged. *)
-	let checks = {uninitialized = false; type_value = false; field = tctx.curfield; possible_tre = false} in
+	let checks = {uninitialized = false; type_value = false; field = tctx.curfield; possible_tre = false; may_throw = false; may_construct = false; may_write = false; seen_function = false} in
 	let fix_returns = fix_return_dynamic_from_void_function checks true in
 	let tre = if defined com Define.AnalyzerOptimize then Tre.run tctx else (fun e -> e) in
+	let reset_checks () =
+		checks.may_throw <- false;
+		checks.may_construct <- false;
+		checks.may_write <- false;
+		checks.seen_function <- false;
+		checks.uninitialized <- false;
+		checks.type_value <- false;
+		checks.field <- tctx.curfield;
+		checks.possible_tre <- false
+	in
+	let scan = needs_return_passes checks in
+	let repair = ref false in
+	(* Constant folding and sanitation only remove or wrap these sites.
+	   A new body from TRE or inlining must be scanned from scratch. *)
+	let invalidate () =
+		checks.may_throw <- true;
+		checks.may_construct <- true;
+		checks.may_write <- true
+	in
 	let filters = [
-		"local_statics",LocalStatic.run tctx;
+		"local_statics",(fun e ->
+			reset_checks ();
+			repair := detail_times || scan e;
+			if !repair then LocalStatic.run tctx e else e);
 		"fix_return_dynamic_from_void_function",(fun e ->
-			checks.uninitialized <- false;
-			checks.type_value <- false;
-			checks.field <- tctx.curfield;
-			checks.possible_tre <- false;
-			fix_returns e);
+			if !repair then (reset_checks (); invalidate (); fix_returns e) else e);
 		"check_local_vars_init",(fun e -> if checks.uninitialized then check_local_vars_init tctx e else e);
 		"check_abstract_as_value",(fun e -> if checks.type_value then check_abstract_as_value e else e);
-		"Tre",(fun e -> if checks.possible_tre || checks.field != tctx.curfield then tre e else e);
-		"reduce_expression",Optimizer.reduce_expression tctx;
-		"inline_constructors",InlineConstructors.inline_constructors tctx;
-		"Exceptions_filter",Exceptions.filter tctx;
-		"captured_vars",CapturedVars.captured_vars com;
+		"Tre",(fun e -> if checks.possible_tre || checks.field != tctx.curfield then begin
+			let e' = tre e in
+			if e' != e then invalidate ();
+			e'
+		end else e);
+		"reduce_expression",Optimizer.reduce_expression ~on_inline:invalidate tctx;
+		"inline_constructors",(fun e ->
+			if not checks.may_construct then e else
+			let e' = InlineConstructors.inline_constructors tctx e in
+			if e' != e then invalidate ();
+			e');
+		"Exceptions_filter",(let filter = Exceptions.filter tctx in
+			fun e -> if checks.may_throw then filter e else e);
+		"captured_vars",(fun e ->
+			if com.platform <> Js || checks.may_throw || checks.may_write ||
+				(checks.seen_function && (match e.eexpr with TFunction _ -> false | _ -> true)) ||
+				detail_times then CapturedVars.captured_vars com e else e);
 	] in
 	let filters =
 		match com.platform with
