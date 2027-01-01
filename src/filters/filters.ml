@@ -915,6 +915,13 @@ let save_class_state ~save_state ~js_buffer ctx t =
 			add_class_field_flag f CfPostProcessed;
 			f,f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params
 		in
+		(* Only the declarations are stable. Keep their order, including
+		   duplicates, and snapshot each current type again on every save. *)
+		let rec collect before acc entries =
+			if entries == before then acc else match entries with
+			| (v,_) :: rest -> collect before (v :: acc) rest
+			| [] -> assert false
+		in
 		let save_expr e =
 			has_try := false;
 			count := 0;
@@ -923,7 +930,20 @@ let save_class_state ~save_state ~js_buffer ctx t =
 			mk_saved_expr ~js_hints e !has_try
 		in
 		let mk_field_restore f =
-			f.cf_saved_expr <- Option.map save_expr f.cf_expr;
+			f.cf_saved_expr <- (match f.cf_expr,f.cf_saved_expr with
+			| Some e,Some saved when e == saved.se_expr && Array.length saved.se_js_hints > 0 && Array.length js_buffer > 0 ->
+				let locals = match saved.se_locals with
+					| Some locals ->
+						List.iter add locals;
+						saved.se_locals
+					| None ->
+						let before = !vars in
+						count := Array.length js_buffer;
+						save_vars e;
+						Some (collect before [] !vars)
+				in
+				Some {saved with se_locals = locals; se_purity_sites = None; se_deprecation_sites = None; se_dce_sites = None}
+			| _ -> Option.map save_expr f.cf_expr);
 			save_field f,f.cf_overloads,List.map save_field f.cf_overloads
 		in
 		let restore (f,name,kind,expr,t,meta,params) =

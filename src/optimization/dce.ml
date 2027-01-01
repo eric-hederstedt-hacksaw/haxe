@@ -782,6 +782,8 @@ let mark_site dce = function
 
 external prefetch_sites : dce_site -> dce_site -> unit = "haxe_prefetch_dce" [@@noalloc]
 
+external prefetch_body : texpr array -> unit = "haxe_prefetch_js_field" [@@noalloc]
+
 let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
 	| Some e,Some saved when e == saved.se_expr && c.cl_module.m_extra.m_processed < dce.com.compilation_step ->
 		begin match saved.se_dce_sites with
@@ -794,6 +796,7 @@ let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
 				mark_site dce sites.(i)
 			done
 		| None ->
+			prefetch_body saved.se_js_hints;
 			let sites = index_expr e in
 			Array.iter (mark_site dce) sites;
 			saved.se_dce_sites <- Some sites
@@ -805,6 +808,9 @@ let mark_body dce c cf = match cf.cf_expr,cf.cf_saved_expr with
 		dce.has_try <- false;
 		expr dce e;
 		if not dce.has_try then cf.cf_saved_expr <- Some (mk_saved_expr e false)
+	| Some e,Some saved when e == saved.se_expr ->
+		prefetch_body saved.se_js_hints;
+		expr dce e
 	| Some e,_ -> expr dce e
 	| _ -> ()
 

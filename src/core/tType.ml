@@ -233,6 +233,7 @@ and saved_field_expr = {
 	mutable se_deprecation_sites : deprecation_site array option;
 	mutable se_dce_sites : dce_site array option;
 	se_js_hints : texpr array;
+	se_locals : tvar list option;
 }
 
 and tclass_field = {
