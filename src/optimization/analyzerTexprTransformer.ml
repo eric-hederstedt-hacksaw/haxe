@@ -114,18 +114,14 @@ let rec func ctx bb tf t p =
 		| TParenthesis e1 -> can_be_optimized e1
 		| _ -> false
 	in
-	let rec plan_values had_side_effect acc = function
-		| [] -> acc
-		| e :: el ->
-			if had_side_effect then begin
-				let bind = might_be_affected e || has_side_effect e || can_be_optimized e in
-				plan_values true ((bind,e) :: acc) el
-			end else begin
-				let side_effect = has_side_effect e in
-				if side_effect then collect_modified_locals e;
-				let opt = can_be_optimized e in
-				plan_values (side_effect || opt) ((opt,e) :: acc) el
-			end
+	(* Only earlier operands can read the write set. Constants and
+	   closures never check locals, and a call is always affected. *)
+	let can_read e = match e.eexpr with
+		| TConst _ | TTypeExpr _ | TIdent _ | TFunction _ | TCall _ | TNew _ -> false
+		| TLocal v -> not (has_var_flag v VCaptured)
+		| TField({eexpr = TConst _ | TTypeExpr _ | TIdent _},_) -> false
+		| TField(e1,fa) -> is_read_only_field_access e1 fa
+		| _ -> true
 	in
 	let rec value' bb e = match e.eexpr with
 		| TLocal _ | TIdent _ ->
@@ -230,7 +226,32 @@ let rec func ctx bb tf t p =
 		(* Even an identity walk rebuilds long lists in Texpr.map_expr_list. *)
 		if List.compare_length_with el Texpr.map_expr_list_limit > 0 then ctx.deep_sweep <- true;
 		Hashtbl.clear modified_locals;
-		lower_values bb [] (plan_values false [] (List.rev el))
+		plan_values bb false [] (List.rev el)
+	and plan_values bb had_side_effect acc = function
+		| [] -> bb,[]
+		| [first] ->
+			(* No earlier operand can query this one's local writes. Still
+			   run the effect check, which can diagnose invalid purity. *)
+			let bind = if had_side_effect then
+				might_be_affected first || has_side_effect first || can_be_optimized first
+			else begin
+				ignore (has_side_effect first);
+				can_be_optimized first
+			end in
+			if bb == g.g_unreachable then bb,[] else
+			let bb,e = if bind then bind_to_temp bb first else value bb first in
+			lower_values bb [e] acc
+		| e :: el ->
+			if had_side_effect then begin
+				let bind = might_be_affected e || has_side_effect e || can_be_optimized e in
+				plan_values bb true ((bind,e) :: acc) el
+			end else begin
+				let side_effect = has_side_effect e in
+				if side_effect && (match el with [x] -> can_read x | _ -> true) then
+					collect_modified_locals e;
+				let opt = can_be_optimized e in
+				plan_values bb (side_effect || opt) ((opt,e) :: acc) el
+			end
 	and lower_values bb acc = function
 		| (bind,e) :: el when bb != g.g_unreachable ->
 			let bb,e = if bind then bind_to_temp bb e else value bb e in
