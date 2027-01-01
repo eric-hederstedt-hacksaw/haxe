@@ -179,7 +179,8 @@ let module_extra file sign time kind policy =
 
 
 let mk_saved_expr ?(js_hints=[||]) e has_try =
-	{se_expr = e; se_has_try = has_try; se_deprecation_sites = None; se_dce_sites = None; se_js_hints = js_hints}
+	{se_expr = e; se_has_try = has_try; se_purity_sites = None; se_deprecation_sites = None;
+		se_dce_sites = None; se_js_hints = js_hints}
 
 let mk_field name ?(public = true) ?(static = false) t p name_pos = {
 	cf_name = name;

@@ -1170,6 +1170,38 @@ module Purity = struct
 		taint node;
 		raise Exit
 
+	(* Only index immutable structure. Each call, write and metadata check
+	   runs again with the current declarations, in the original order.
+	   Bound the scan because an early impurity can skip a large subtree. *)
+	let purity_sites e =
+		let sites = ref [] in
+		let remaining = ref 512 in
+		let rec loop e =
+			if !remaining = 0 then raise_notrace Exit;
+			decr remaining;
+			match e.eexpr with
+			| TThrow _ | TCall _ | TNew _ | TMeta((Meta.Pure,_,_),_)
+			| TBinop((OpAssign | OpAssignOp _),_,_) | TUnop((Increment | Decrement),_,_) ->
+				sites := e :: !sites
+			| _ -> Type.iter loop e
+		in
+		try
+			loop e;
+			List.rev !sites
+		with Exit -> [e]
+
+	let check_body cf loop e = match cf.cf_saved_expr with
+		| Some saved when saved.se_expr == e ->
+			let sites = match saved.se_purity_sites with
+				| Some sites -> sites
+				| None ->
+					let sites = purity_sites e in
+					saved.se_purity_sites <- Some sites;
+					sites
+			in
+			List.iter loop sites
+		| _ -> loop e
+
 	let apply_to_field prefix is_ctor is_static c cf =
 		let node = get_node_by_id c cf (prefix ^ cf.cf_name) in
 		let check_field c cf =
@@ -1241,7 +1273,7 @@ module Purity = struct
 						begin match node.pn_purity with
 							| Impure -> taint_raise node
 							| Pure -> raise Exit
-							| _ -> loop e
+							| _ -> check_body cf loop e
 						end
 					with Exit ->
 						()

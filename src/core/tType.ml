@@ -229,6 +229,7 @@ and dce_site =
 and saved_field_expr = {
 	se_expr : texpr;
 	se_has_try : bool;
+	mutable se_purity_sites : texpr list option;
 	mutable se_deprecation_sites : deprecation_site array option;
 	mutable se_dce_sites : dce_site array option;
 	se_js_hints : texpr array;
