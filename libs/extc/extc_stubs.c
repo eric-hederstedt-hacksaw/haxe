@@ -683,6 +683,47 @@ CAMLprim value haxe_escape_source_chunk(value input, value length, value escapes
 	return Val_long(pos);
 }
 
+/* Scan a complete, delimited JSON number with at most 15 digits.
+ * The low ten bits encode fractional digits, sign and consumed bytes.
+ * Zero leaves the entire number to the lexer. */
+static inline uintnat json_number(const unsigned char *p, mlsize_t len) {
+	if (len < 2) return 0;
+	unsigned neg = p[0] == '-';
+	unsigned first = neg, i = first;
+	unsigned end = len - first > 16 ? first + 16 : (unsigned)len;
+	uintnat n = 0;
+	unsigned digit = p[i] - '0';
+	if (digit > 9) return 0;
+	n = digit;
+	++i;
+	if (digit) {
+		while (i < end && (digit = p[i] - '0') <= 9) {
+			n = n * 10 + digit;
+			++i;
+		}
+	}
+	unsigned fraction = 0;
+	if (i < end && p[i] == '.') {
+		unsigned start = ++i;
+		while (i < end && (digit = p[i] - '0') <= 9) {
+			n = n * 10 + digit;
+			++i;
+		}
+		if (i == start) return 0;
+		fraction = i - start;
+	}
+	if (i >= len || (!fraction && i - first == 16)) return 0;
+	if (p[i] != ',' && p[i] != ']' && p[i] != '}') return 0;
+	return (n << 10) | (fraction << 6) | (neg << 5) | i;
+}
+
+CAMLprim value haxe_json_number(value bytes, value pos, value stop) {
+	mlsize_t i = Long_val(pos), end = Long_val(stop);
+	if (sizeof(value) < 8 || i >= end || end > caml_string_length(bytes))
+		return Val_long(0);
+	return Val_long(json_number((const unsigned char *)String_val(bytes) + i, end - i));
+}
+
 /* A dce_site is an ordinary variant. Its first argument is usually a
  * type, but can also be an immediate (e.g. a binary operator). */
 CAMLprim value haxe_prefetch_dce(value site, value earlier) {

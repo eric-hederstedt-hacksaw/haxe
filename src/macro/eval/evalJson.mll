@@ -61,39 +61,28 @@ let number decimal lexbuf =
 
 let powers_of_ten = [|1.;10.;100.;1e3;1e4;1e5;1e6;1e7;1e8;1e9;1e10;1e11;1e12;1e13;1e14|]
 
-(* After the first array element, scan compact runs of short numbers in
-   one pass. Keep the same 16-byte bound as [number]. Resume the lexer
-   before the comma unless the entire next element is recognized. *)
+external scan_number : bytes -> int -> int -> int = "haxe_json_number" [@@noalloc]
+
+let[@inline] unpack_number packed =
+	let n = packed lsr 10 in
+	let fraction = (packed lsr 6) land 15 in
+	let negative = packed land 32 <> 0 in
+	if fraction = 0 then integer_value (if negative then -n else n) else
+	let f = float_of_int n in
+	vfloat ((if negative then -.f else f) /. powers_of_ten.(fraction))
+
+(* Commit only complete elements. On a miss, resume before the comma. *)
 let rec number_run array lexbuf len acc sep =
 	let bytes = lexbuf.Lexing.lex_buffer in
 	let stop = lexbuf.Lexing.lex_buffer_len in
 	let pos = sep + 1 in
-	if pos >= stop || Bytes.get bytes sep <> ',' then begin
+	let packed = if pos >= stop || Bytes.get bytes sep <> ',' then 0 else scan_number bytes pos stop in
+	if packed = 0 then begin
 		lexbuf.Lexing.lex_curr_pos <- sep;
 		array len acc lexbuf
 	end else
-	let negative = Bytes.get bytes pos = '-' in
-	let first = if negative then pos + 1 else pos in
-	let i = ref first and n = ref 0 and dot = ref (-1) in
-	while !i < stop && !i - first < 16 && (match Bytes.get bytes !i with
-		| '0'..'9' as c -> n := !n * 10 + Char.code c - Char.code '0'; true
-		| '.' when !dot < 0 -> dot := !i; true
-		| _ -> false)
-	do incr i done;
-	let last = !i in
-	let dot = if !dot < 0 then last else !dot in
-	(* Require an integer part without leading zeros and a digit after a dot. *)
-	if dot = first || last = dot + 1 || last = stop ||
-			(dot > first + 1 && Bytes.get bytes first = '0') ||
-			(match Bytes.get bytes last with ',' | ']' -> false | _ -> true) then begin
-		lexbuf.Lexing.lex_curr_pos <- sep;
-		array len acc lexbuf
-	end else
-	let v = if last = dot then integer_value (if negative then - !n else !n) else
-		let f = float_of_int !n in
-		vfloat ((if negative then -.f else f) /. powers_of_ten.(last - dot - 1))
-	in
-	let acc = Value v :: acc in
+	let last = pos + (packed land 31) in
+	let acc = Value (unpack_number packed) :: acc in
 	if Bytes.get bytes last = ']' then begin
 		lexbuf.Lexing.lex_curr_pos <- last + 1;
 		make_array (len + 1) acc
@@ -124,9 +113,17 @@ rule value = parse
 	| "true" { Value vtrue }
 	| "false" { Value vfalse }
 	| '"' (scalar* as s) '"' { Value (EvalEncode.encode_string s) }
-	| integer { Value (number false lexbuf) }
-	| decimal { Value (number true lexbuf) }
-	| exponent as s { Value (vfloat (float_of_string s)) }
+	| '-' | digit {
+		let pos = lexbuf.Lexing.lex_start_pos in
+		let packed = scan_number lexbuf.Lexing.lex_buffer pos lexbuf.Lexing.lex_buffer_len in
+		if packed = 0 then begin
+			lexbuf.Lexing.lex_curr_pos <- pos;
+			long_number lexbuf
+		end else begin
+			lexbuf.Lexing.lex_curr_pos <- pos + (packed land 31);
+			Value (unpack_number packed)
+		end
+	}
 	| '[' space* ']' { Value (EvalEncode.encode_array_a [||]) }
 	| '[' {
 		let v = value lexbuf in
@@ -134,6 +131,10 @@ rule value = parse
 		else array 1 [v] lexbuf
 	}
 	| '{' space* '}' { Object [] }
+	| '{' '"' (scalar* as name) '"' ':' {
+		let v = value lexbuf in
+		object_sep ((name,v) :: []) lexbuf
+	}
 	| '{' { field [] lexbuf }
 	| _ | eof { raise Fallback }
 
@@ -150,8 +151,18 @@ and field acc = parse
 	| _ | eof { raise Fallback }
 
 and object_sep acc = parse
+	| ',' '"' (scalar* as name) '"' ':' {
+		let v = value lexbuf in
+		object_sep ((name,v) :: acc) lexbuf
+	}
 	| space* ',' { field acc lexbuf }
 	| space* '}' { Object (List.rev acc) }
+	| _ | eof { raise Fallback }
+
+and long_number = parse
+	| integer { Value (number false lexbuf) }
+	| decimal { Value (number true lexbuf) }
+	| exponent as s { Value (vfloat (float_of_string s)) }
 	| _ | eof { raise Fallback }
 
 and finish = parse
