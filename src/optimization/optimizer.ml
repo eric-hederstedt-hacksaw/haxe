@@ -230,7 +230,7 @@ let reduce_expr e =
 	| _ ->
 		e
 
-external prefetch_access : texpr -> tfield_access -> unit = "haxe_prefetch_field_expr" [@@noalloc]
+external prefetch_access : texpr -> tfield_access -> unit = "haxe_prefetch_receiver" [@@noalloc]
 
 let map_and_sanitize ?(on_break=ignore) com reduce =
 	let rec loop e = match e.eexpr with

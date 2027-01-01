@@ -629,6 +629,14 @@ CAMLprim value haxe_prefetch_field_expr(value e, value node) {
 	return Val_unit;
 }
 
+CAMLprim value haxe_prefetch_receiver(value e, value node) {
+#if defined(__GNUC__) || defined(__clang__)
+	prefetch_block_value(e);
+	prefetch_block_value(node);
+#endif
+	return Val_unit;
+}
+
 CAMLprim value haxe_escape_source_chunk(value input, value length, value escapes, value output) {
 	mlsize_t n = Long_val(length), pos = 0;
 	if (n > caml_string_length(input) || n > caml_string_length(output) / 4 ||
