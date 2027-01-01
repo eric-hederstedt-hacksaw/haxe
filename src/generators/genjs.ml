@@ -290,6 +290,8 @@ let start_mapped_line smap =
 	smap.print_comma <- false;
 	if smap.current_expr != unmapped then encode_mapping smap smap.current_expr
 
+external find_newline : string -> bool = "haxe_find_newline" [@@noalloc]
+
 let rec scan_newlines smap str from =
 	match String.index_from_opt str from '\n' with
 	| None ->
@@ -301,7 +303,9 @@ let rec scan_newlines smap str from =
 let handle_newlines ctx str =
 	match ctx.smap with
 	| None -> ()
-	| Some smap -> scan_newlines smap str 0
+	| Some smap ->
+		if find_newline str then scan_newlines smap str 0
+		else smap.output_current_col <- smap.output_current_col + String.length str
 
 let flush ctx =
 	let chan =

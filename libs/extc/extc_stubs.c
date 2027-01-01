@@ -637,6 +637,12 @@ CAMLprim value haxe_prefetch_receiver(value e, value node) {
 	return Val_unit;
 }
 
+CAMLprim value haxe_find_newline(value str) {
+	const char *s = String_val(str);
+	mlsize_t len = caml_string_length(str);
+	return Val_bool(memchr(s, '\n', len) != NULL);
+}
+
 CAMLprim value haxe_escape_source_chunk(value input, value length, value escapes, value output) {
 	mlsize_t n = Long_val(length), pos = 0;
 	if (n > caml_string_length(input) || n > caml_string_length(output) / 4 ||
