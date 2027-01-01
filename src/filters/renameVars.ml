@@ -193,7 +193,10 @@ let bind scope v =
 	Bindings.add scope.bindings v.v_id d;
 	d
 
+external prefetch_name : string -> metadata -> unit = "haxe_prefetch_field_expr" [@@noalloc]
+
 let declare_var rc scope v =
+	prefetch_name v.v_name [];
 	if not rc.rc_ranges then declare_with_overlaps rc scope v else begin
 		if Bindings.mem scope.bindings v.v_id then raise Rebound;
 		if scope.loop_count = 0 then scope.position <- ref (!(scope.position) + 1)
@@ -297,6 +300,12 @@ and collect_ignore_block rc scope e =
 
 let trailing_numbers = Str.regexp "[0-9]+$"
 
+(* Most conflicts use small suffixes. Share just the decimal
+   strings, constructing each candidate from its original name. *)
+let suffix =
+	let digits = Array.init 64 string_of_int in
+	fun n -> if n >= 0 && n < Array.length digits then digits.(n) else string_of_int n
+
 (**
 	Rename `v` if needed
 *)
@@ -315,12 +324,12 @@ let maybe_rename_var rc reserved index d =
 	let count = ref 0 in
 	let same_name _ o = !name = o.v_name in
 	while (
-		Hashtbl.mem rc.rc_global_reserved !name
-		|| (match Hashtbl.find_opt reserved !name with Some last -> last > index | None -> false)
+		(match Hashtbl.find_opt reserved !name with Some last -> last > index | None -> false)
+		|| Hashtbl.mem rc.rc_global_reserved !name
 		|| (not (IntMap.is_empty d.overlaps) && IntMap.exists same_name d.overlaps)
 	) do
 		incr count;
-		name := v.v_name ^ (string_of_int !count);
+		name := v.v_name ^ suffix !count;
 	done;
 	commit !name;
 	if rc.rc_no_shadowing || (has_var_flag v VCaptured && rc.rc_hoisting) then Hashtbl.replace reserved v.v_name max_int
