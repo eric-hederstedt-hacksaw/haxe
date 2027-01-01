@@ -996,7 +996,8 @@ let save_class_state ~save_state ~js_buffer ctx t =
 						save_vars e;
 						Some (collect before [] !vars)
 				in
-				Some {saved with se_locals = locals; se_purity_sites = None; se_deprecation_sites = None; se_dce_sites = None}
+				(* Deprecation targets depend only on the immutable body shape. *)
+				Some {saved with se_locals = locals; se_purity_sites = None; se_dce_sites = None}
 			| _ -> Option.map save_expr f.cf_expr);
 			save_field f,f.cf_overloads,List.map save_field f.cf_overloads
 		in

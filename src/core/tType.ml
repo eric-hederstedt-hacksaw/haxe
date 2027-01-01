@@ -206,11 +206,14 @@ and texpr = {
 	epos : pos;
 }
 
-and deprecation_site =
-	| DSClassField of tclass * tclass_field * pos
-	| DSField of tclass_field * pos
-	| DSClass of tclass * pos
-	| DSOther of texpr
+and deprecation_targets = {
+	ds_classes : tclass array;
+	ds_fields : tclass_field array;
+	ds_new : tclass array;
+	ds_enums : tenum array;
+	ds_enum_fields : tenum_field array;
+	ds_deprecated : bool;
+}
 
 and dce_site =
 	| DceType of t * pos
@@ -230,7 +233,7 @@ and saved_field_expr = {
 	se_expr : texpr;
 	se_has_try : bool;
 	mutable se_purity_sites : texpr list option;
-	mutable se_deprecation_sites : deprecation_site array option;
+	mutable se_deprecation_sites : deprecation_targets option;
 	mutable se_dce_sites : dce_site array option;
 	se_js_hints : texpr array;
 	se_locals : tvar list option;

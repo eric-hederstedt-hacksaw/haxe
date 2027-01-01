@@ -111,38 +111,91 @@ let check_class_field com c cf p =
 let run_on_expr com e =
 	iter_sites (check_class_field com) (check_cf com) (check_class com) (check_other_site com) e
 
-(* Keep frequently checked declarations close to their use positions instead
-   of walking through the expression and field access on every reuse. *)
-let check_site com = function
-	| DSClassField(c,cf,p) -> check_class_field com c cf p
-	| DSField(cf,p) -> check_cf com cf p
-	| DSClass(c,p) -> check_class com c p
-	| DSOther e -> check_other_site com e
+external prefetch_sites : texpr array -> unit = "haxe_prefetch_js_field" [@@noalloc]
+
+let rec deprecated = function
+	| [] -> false
+	| (Meta.Deprecated,_,_) :: _ -> true
+	| _ :: rest -> deprecated rest
+
+let deprecated_class c = deprecated c.cl_meta
+let deprecated_field cf = deprecated cf.cf_meta
+let deprecated_enum en = deprecated en.e_meta
+let deprecated_enum_field ef = deprecated ef.ef_meta
+let deprecated_new c =
+	deprecated_class c || match c.cl_constructor with
+	| Some cf when cf.cf_overloads = [] -> deprecated_field cf
+	| _ -> false
+
+(* A negative result has no effects. On any possible warning, use
+   the original traversal for positions, ordering and live callbacks. *)
+let may_warn sites =
+	Array.exists deprecated_class sites.ds_classes ||
+	Array.exists deprecated_field sites.ds_fields ||
+	Array.exists deprecated_new sites.ds_new ||
+	Array.exists deprecated_enum sites.ds_enums ||
+	Array.exists deprecated_enum_field sites.ds_enum_fields ||
+	sites.ds_deprecated
+
+(* A position only chooses a scratch slot. Drop a reference only
+   on physical identity with a declaration already in this body.
+   Collisions or changing positions can only leave extra checks. *)
+let targets pos = function
+	| x :: (_ :: _ :: _ :: _ :: _ :: _ :: _ :: _ as rest) ->
+		let seen = Array.make 128 x in
+		let add acc y =
+			let i = (pos y).pmin land 127 in
+			if seen.(i) == y then acc else begin
+				seen.(i) <- y;
+				y :: acc
+			end
+		in
+		Array.of_list (List.fold_left add [x] rest)
+	| l -> Array.of_list l
+
+let add items x = match !items with
+	| last :: _ when last == x -> ()
+	| _ -> items := x :: !items
 
 let run_on_field dctx cf =
 	match cf.cf_expr with
-	| Some e when not (Meta.has Meta.Deprecated cf.cf_meta) ->
+	| Some e when not (deprecated cf.cf_meta) ->
 		let dctx = {dctx with field_meta = cf.cf_meta} in
-		(* Only index restored bodies. Their expression trees are immutable,
-		   but the metadata and constructor overloads have to be checked anew. *)
+		(* Save references, never the answers. Metadata, constructors and
+		   overloads may change even if the body itself is unchanged. *)
 		begin match cf.cf_saved_expr with
 		| Some saved when saved.se_expr == e ->
 			begin match saved.se_deprecation_sites with
 			| Some sites ->
-				Array.iter (check_site dctx) sites
+				if may_warn sites then run_on_expr dctx e
 			| None ->
-				let sites = DynArray.create () in
-				let add site =
-					DynArray.add sites site;
-					check_site dctx site
+				prefetch_sites saved.se_js_hints;
+				let classes = ref [] and fields = ref [] in
+				let news = ref [] and enums = ref [] and enum_fields = ref [] in
+				let explicit = ref false in
+				let other e =
+					begin match e.eexpr with
+					| TNew(c,_,_) -> add news c
+					| TField(_,FEnum(en,ef)) -> add enums en; add enum_fields ef
+					| TTypeExpr (TEnumDecl en) | TCast(_,Some (TEnumDecl en)) -> add enums en
+					| TTypeExpr (TTypeDecl _ | TAbstractDecl _) | TCast(_,Some (TTypeDecl _ | TAbstractDecl _)) -> ()
+					| _ -> explicit := true
+					end;
+					check_other_site dctx e
 				in
 				iter_sites
-					(fun c cf p -> add (DSClassField(c,cf,p)))
-					(fun cf p -> add (DSField(cf,p)))
-					(fun c p -> add (DSClass(c,p)))
-					(fun e -> add (DSOther e))
-					e;
-				saved.se_deprecation_sites <- Some (DynArray.to_array sites)
+					(fun c cf p -> add classes c; add fields cf; check_class_field dctx c cf p)
+					(fun cf p -> add fields cf; check_cf dctx cf p)
+					(fun c p -> add classes c; check_class dctx c p)
+					other e;
+				saved.se_deprecation_sites <- Some {
+					ds_classes = targets (fun c -> c.cl_pos) !classes;
+					ds_fields = targets (fun cf -> cf.cf_pos) !fields;
+					ds_new = Array.of_list !news;
+					ds_enums = Array.of_list !enums;
+					ds_enum_fields = Array.of_list !enum_fields;
+					ds_deprecated = !explicit;
+				}
 			end
 		| _ ->
 			run_on_expr dctx e
