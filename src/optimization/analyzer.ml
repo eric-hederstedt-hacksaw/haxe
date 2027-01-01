@@ -48,13 +48,8 @@ module Ssa = struct
 	open Graph
 
 	let add_phi bb v =
-		let p = bb.bb_pos in
-		let ev = mk (TLocal v) v.v_type p in
-		let el = List.map (fun _ -> ev) bb.bb_incoming in
-		let e_phi = mk (TConst (TString "phi")) t_dynamic p in
-		let ec = mk (TCall(e_phi,el)) t_dynamic p in
-		let e = mk (TBinop(OpAssign,ev,ec)) t_dynamic p in
-		add_phi_expr bb e
+		let args = List.map (fun _ -> v) bb.bb_incoming in
+		BasicBlock.add_phi bb {phi_var = v; phi_type = v.v_type; phi_args = args}
 
 	(* Finish each frontier before processing the definitions it enqueues. *)
 	let rec visit_frontier i vi work = function
@@ -100,31 +95,27 @@ module Ssa = struct
 			vi.vi_ssa_edges <- use :: vi.vi_ssa_edges;
 			v
 
+	let[@inline] update_input g edge use v inc =
+		if inc.cfg_from != edge.cfg_from then v else
+		read_var g v use
+
 	let update_phi g edge =
 		let bb = edge.cfg_to in
-		if bb.bb_phi.length = 0 then () else
-		let rec loop i e =
-			match e.eexpr with
-			| TBinop(OpAssign,({eexpr = TLocal v0} as e1), ({eexpr = TCall({eexpr = TConst (TString "phi")} as ephi,el)} as ecall)) ->
-				let use = bb,LUPhi i in
-				let el = List.map2 (fun e inc ->
-					let bb_pred = inc.cfg_from in
-					if bb_pred != edge.cfg_from then
-						e
-					else match e.eexpr with
-					| TLocal v ->
-						let v' = read_var g v use in
-						{e with eexpr = TLocal v'}
-					| _ ->
-						die "" __LOC__
-				) el edge.cfg_to.bb_incoming in
-				let ephi = {ecall with eexpr = TCall(ephi,el)} in
-				(get_var_info g v0).vi_value <- Some use;
-				{e with eexpr = TBinop(OpAssign,e1,ephi)}
-			| _ ->
-				Type.map_expr (loop i) e
-		in
-		ExprArray.mapi_in_place loop bb.bb_phi
+		let a = bb.bb_phi in
+		for i = 0 to a.count - 1 do
+			let phi = a.rows.(i) in
+			let use = bb,LUPhi i in
+			(* Duplicate predecessors still register every use in order. *)
+			let args = match phi.phi_args,bb.bb_incoming with
+				| [x;y],[a;b] ->
+					let x = update_input g edge use x a in
+					let y = update_input g edge use y b in
+					[x;y]
+				| args,edges -> List.map2 (update_input g edge use) args edges
+			in
+			(get_var_info g phi.phi_var).vi_value <- Some use;
+			phi.phi_args <- args
+		done
 
 	let rename g =
 		let[@inline] write_var v ((bb,_) as use) =
@@ -162,17 +153,18 @@ module Ssa = struct
 			in
 			loop e
 		in
-		let[@inline] rename_all bb (a:ExprArray.t) phi =
-			for i = 0 to a.length - 1 do
-				let loc = if phi then LUPhi i else LUEl i in
-				a.data.(i) <- rename_expr bb loc a.data.(i)
-			done
-		in
 		let update = update_phi g in
 		iter_dom_tree g (fun bb ->
 			add_block_flag bb FlagRenamed;
-			rename_all bb bb.bb_phi true;
-			rename_all bb bb.bb_el false;
+			let phis = bb.bb_phi in
+			for i = 0 to phis.count - 1 do
+				let phi = phis.rows.(i) in
+				phi.phi_var <- write_var phi.phi_var (bb,LUPhi i)
+			done;
+			let a = bb.bb_el in
+			for i = 0 to a.length - 1 do
+				a.data.(i) <- rename_expr bb (LUEl i) a.data.(i)
+			done;
 			bb.bb_terminator <- terminator_map (fun e -> rename_expr bb LUTerm e) bb.bb_terminator;
 			List.iter update bb.bb_outgoing
 		)
@@ -219,13 +211,24 @@ module ConstPropagation = struct
 		| ModuleType(mt1,_),ModuleType (mt2,_) -> mt1 == mt2
 		| _ -> false
 
+	let get_cell (cells : t array) v =
+		let i = v.v_analyzer_index in
+		if i < 0 then Top else cells.(i)
+
+	let transfer_local cells v =
+		if (follow v.v_type) == t_dynamic || has_var_flag v VCaptured then
+			Bottom
+		else
+			get_cell cells v
+
 	let propagate g (cells : t array) transfer =
+		let input v = try transfer_local cells v with Exit -> Bottom in
 		let ssa_work_list = ref [] in
 		let cfg_work_list = ref g.g_root.bb_outgoing in
 		let add_cfg_edges edges =
 			cfg_work_list := List.rev_append edges !cfg_work_list
 		in
-		let merge acc e =
+		let merge transfer acc e =
 			if equals acc (transfer e) then acc else Bottom
 		in
 		let rec collect_inputs acc el edges = match el,edges with
@@ -234,19 +237,19 @@ module ConstPropagation = struct
 			| [],[] -> acc
 			| _ -> invalid_arg "List.fold_left2"
 		in
-		let visit_phi bb el =
+		let visit_phi transfer bb el =
 			(* Evaluate active inputs in reverse incoming-edge order. The
 			   common two-way join needs no temporary list. *)
 			match el,bb.bb_incoming with
 			| [e1;e2],[a;b] ->
 				if has_edge_flag b FlagExecutable then
 					let v = transfer e2 in
-					if has_edge_flag a FlagExecutable then merge v e1 else v
+					if has_edge_flag a FlagExecutable then merge transfer v e1 else v
 				else if has_edge_flag a FlagExecutable then transfer e1 else Bottom
 			| _ ->
 				match collect_inputs [] el bb.bb_incoming with
 				| [] -> Bottom
-				| e :: el -> List.fold_left merge (transfer e) el
+				| e :: el -> List.fold_left (merge transfer) (transfer e) el
 		in
 		let set_lattice_cell v e =
 			let i = var_index v in
@@ -259,7 +262,7 @@ module ConstPropagation = struct
 		let visit_assignment bb v e =
 			match e.eexpr with
 			| TCall({eexpr = TConst (TString "phi")},el) ->
-				set_lattice_cell v (visit_phi bb el)
+				set_lattice_cell v (visit_phi transfer bb el)
 			| _ ->
 				if has_block_flag bb FlagExecutable then
 					set_lattice_cell v (transfer e)
@@ -315,14 +318,12 @@ module ConstPropagation = struct
 			| _ ->
 				false
 		in
+		let visit_row bb phi =
+			set_lattice_cell phi.phi_var (visit_phi input bb phi.phi_args)
+		in
 		let visit_phis bb =
-			for i = 0 to bb.bb_phi.length - 1 do
-				let e = bb.bb_phi.data.(i) in
-				match e.eexpr with
-					| TBinop(OpAssign,{eexpr = TLocal v},{eexpr = TCall({eexpr = TConst (TString "phi")},el)}) ->
-						set_lattice_cell v (visit_phi bb el)
-					| _ -> die "" __LOC__
-			done
+			let a = bb.bb_phi in
+			for i = 0 to a.count - 1 do visit_row bb a.rows.(i) done
 		in
 		let rec loop () = match !cfg_work_list,!ssa_work_list with
 			| edge :: edges,_ ->
@@ -341,17 +342,15 @@ module ConstPropagation = struct
 				loop();
 			| [],((bb,luk) :: edges) ->
 				ssa_work_list := edges;
-				let e = get_texpr bb luk in
-				ignore(visit_expression bb (match luk with LUTerm -> true | _ -> false) e);
+				begin match luk with
+				| LUPhi i -> visit_row bb (get_phi bb i)
+				| LUEl _ | LUTerm -> ignore (visit_expression bb (luk = LUTerm) (get_texpr bb luk))
+				end;
 				loop()
 			| [],[] ->
 				()
 		in
 		loop ()
-
-	let get_cell (cells : t array) v =
-		let i = v.v_analyzer_index in
-		if i < 0 then Top else cells.(i)
 
 	let wrap p = function
 		| Const ct -> mk (TConst ct) t_dynamic null_pos
@@ -376,10 +375,7 @@ module ConstPropagation = struct
 			| TTypeExpr mt ->
 				ModuleType(mt,e.etype)
 			| TLocal v ->
-				if (follow v.v_type) == t_dynamic || has_var_flag v VCaptured then
-					Bottom
-				else
-					get_cell cells v
+				transfer_local cells v
 			| TBinop(OpAssign,_,e2) ->
 				eval outer e2
 			| TBinop(op,e1,e2) ->
@@ -504,15 +500,17 @@ module CopyPropagation = struct
 		| Local of tvar
 		| This of Type.t
 
+	let local v = if has_var_flag v VCaptured then NoCopy else Local v
+
 	let rec source e = match e.eexpr with
-		| TLocal v when not (has_var_flag v VCaptured) -> Local v
+		| TLocal v -> local v
 		| TConst TThis -> This e.etype
 		| TParenthesis e1 | TMeta(_,e1) | TCast(e1,None) -> source e1
 		| _ -> NoCopy
 
 	(* Every incoming edge participates. A phi is a copy if all inputs
 	   name the same source. Keep the last input, as for constant propagation. *)
-	let phi_source bb el =
+	let phi_source source bb el =
 		let merge acc e _ = match acc,source e with
 			| Local v,(Local v' as copy) when v.v_id = v'.v_id -> copy
 			| This t,(This t' as copy) when t == t' -> copy
@@ -535,21 +533,28 @@ module CopyPropagation = struct
 				has_uses := true;
 				add_block_flag bb FlagCopyPropagation
 		in
+		let set_copy v copy =
+			let i = var_index v in
+			cells.(i) <- copy;
+			if copy != NoCopy then
+				List.iter mark_use (Table.get g.g_var_infos i).vi_ssa_edges
+		in
 		iter_dom_tree g (fun bb ->
 			List.iter (fun edge -> add_edge_flag edge FlagCopyPropagation) bb.bb_incoming;
 			let visit e = match e.eexpr with
 				| TBinop(OpAssign,{eexpr = TLocal v},e2) | TVar(v,Some e2) ->
 					let copy = match e2.eexpr with
-						| TCall({eexpr = TConst (TString "phi")},el) -> phi_source bb el
+						| TCall({eexpr = TConst (TString "phi")},el) -> phi_source source bb el
 						| _ -> source e2
 					in
-					let i = var_index v in
-					cells.(i) <- copy;
-					if copy != NoCopy then
-						List.iter mark_use (Table.get g.g_var_infos i).vi_ssa_edges
+					set_copy v copy
 				| _ -> ()
 			in
-			ExprArray.iter visit bb.bb_phi;
+			let a = bb.bb_phi in
+			for i = 0 to a.count - 1 do
+				let phi = a.rows.(i) in
+				set_copy phi.phi_var (phi_source local bb phi.phi_args)
+			done;
 			ExprArray.iter visit bb.bb_el;
 			terminator_iter visit bb.bb_terminator
 		);
@@ -643,6 +648,8 @@ module LocalDce = struct
 				let vi = get_var_info ctx.graph v in
 				begin match vi.vi_value with
 					| None -> ()
+					| Some (bb,LUPhi i) ->
+						(try List.iter use (get_phi bb i).phi_args with Not_found -> ())
 					| Some loc -> (try expr (get_var_value loc) with Not_found -> ())
 				end;
 				begin match vi.vi_reaching_def with
@@ -668,7 +675,11 @@ module LocalDce = struct
 		let rec mark bb =
 			add_block_flag bb FlagDce;
 			ExprArray.iter expr bb.bb_el;
-			ExprArray.iter expr bb.bb_phi;
+			let a = bb.bb_phi in
+			for i = 0 to a.count - 1 do
+				let phi = a.rows.(i) in
+				if keep phi.phi_var then List.iter use phi.phi_args
+			done;
 			terminator_iter expr bb.bb_terminator;
 			List.iter (fun edge ->
 				if not (has_edge_flag edge FlagDce) then begin
@@ -713,16 +724,19 @@ module Debug = struct
 
 	let s_var v = Printf.sprintf "%s<%i>" v.v_name v.v_id
 
-	let s_exprs (a : ExprArray.t) =
-		if a.length = 0 then "" else
-		let lines = Array.init a.length (fun i -> s_expr_pretty a.data.(i)) in
+	let phi_exprs bb =
+		List.init bb.bb_phi.count (fun i -> phi_expr bb bb.bb_phi.rows.(i))
+
+	let s_exprs n get =
+		if n = 0 then "" else
+		let lines = Array.init n (fun i -> s_expr_pretty (get i)) in
 		"\n" ^ String.concat "\n" (Array.to_list lines)
 
 	let dot_debug_node g ch nil bb =
 		let s = Printf.sprintf "(%i)" bb.bb_id in
 		let s = List.fold_left (fun s ni -> s ^ match ni with
-			| NIExpr -> s_exprs bb.bb_el
-			| NIPhi -> s_exprs bb.bb_phi
+			| NIExpr -> s_exprs bb.bb_el.length (fun i -> bb.bb_el.data.(i))
+			| NIPhi -> s_exprs bb.bb_phi.count (fun i -> phi_expr bb bb.bb_phi.rows.(i))
 			| NIVars -> if bb.bb_var_writes = [] then "" else "\n" ^ String.concat ", " (List.map (fun v -> s_var v) bb.bb_var_writes)
 			| NILoopGroups -> if bb.bb_loop_groups = [] then "" else "\nLoops: " ^ (String.concat ", " (List.map string_of_int bb.bb_loop_groups))
 			| NIScopes -> if bb.bb_scopes = [] then "" else "\nScopes: " ^ (String.concat ", " (List.map string_of_int bb.bb_scopes))
@@ -805,7 +819,7 @@ module Debug = struct
 			let s_expr luk e =
 				Printf.fprintf ch "\t<tr><td port=\"%s\" align=\"left\">%s</td></tr>\n" (expr_name luk) (s_escape (htmlescape (s_expr_pretty e)))
 			in
-			List.iteri (fun i e -> s_expr (LUPhi i) e) (ExprArray.to_list bb.bb_phi);
+			List.iteri (fun i e -> s_expr (LUPhi i) e) (phi_exprs bb);
 			List.iteri (fun i e -> s_expr (LUEl i) e) (ExprArray.to_list bb.bb_el);
 			Printf.fprintf ch "\t<tr><td port=\"out\"></td></tr>\n</table>>];\n";
 		) g.g_nodes;
@@ -904,7 +918,7 @@ module Debug = struct
 				else
 					acc
 			in
-			let _,active_nodes = List.fold_left (fun (i,acc) e -> (i + 1),f (LUPhi i) acc e) (0,[]) (ExprArray.to_list bb.bb_phi) in
+			let _,active_nodes = List.fold_left (fun (i,acc) e -> (i + 1),f (LUPhi i) acc e) (0,[]) (phi_exprs bb) in
 			let _,active_nodes = List.fold_left (fun (i,acc) e -> (i + 1),f (LUEl i) acc e) (0,active_nodes) (ExprArray.to_list bb.bb_el) in
 			if active_nodes <> [] then begin
 				Printf.fprintf ch "subgraph cluster_%i {\n" bb.bb_id;
