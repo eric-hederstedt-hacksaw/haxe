@@ -643,6 +643,30 @@ CAMLprim value haxe_find_newline(value str) {
 	return Val_bool(memchr(s, '\n', len) != NULL);
 }
 
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#endif
+
+CAMLprim value haxe_comment_text(value text, value start, value limit) {
+	const unsigned char *s = (const unsigned char *)String_val(text);
+	mlsize_t i = Long_val(start), n = Long_val(limit);
+	if (i >= n || n > caml_string_length(text)) return start;
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+	/* The high bit also stops the run before any UTF-8 character. */
+	for (; i + 16 <= n; i += 16) {
+		__m128i x;
+		memcpy(&x, s + i, sizeof(x));
+		__m128i stars = _mm_cmpeq_epi8(x, _mm_set1_epi8('*'));
+		__m128i lf = _mm_cmpeq_epi8(x, _mm_set1_epi8('\n'));
+		__m128i cr = _mm_cmpeq_epi8(x, _mm_set1_epi8('\r'));
+		int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(x, stars), _mm_or_si128(lf, cr)));
+		if (mask) return Val_long(i + __builtin_ctz((unsigned)mask));
+	}
+#endif
+	while (i < n && s[i] < 128 && s[i] != '*' && s[i] != '\n' && s[i] != '\r') ++i;
+	return Val_long(i);
+}
+
 CAMLprim value haxe_escape_source_chunk(value input, value length, value escapes, value output) {
 	mlsize_t n = Long_val(length), pos = 0;
 	if (n > caml_string_length(input) || n > caml_string_length(output) / 4 ||

@@ -496,11 +496,24 @@ let xml_name_start_char = [%sedlex.regexp? '$' | ':' | 'A'..'Z' | '_' | 'a'..'z'
 let xml_name_char = [%sedlex.regexp? xml_name_start_char | '-' | '.' | '0'..'9' | 0xB7 | 0x0300 .. 0x036F | 0x203F .. 0x2040]
 let xml_name = [%sedlex.regexp? Opt(xml_name_start_char, Star xml_name_char)]
 
-let rec comment_text s i len =
-	if i = len then i else
-	match String.unsafe_get s i with
-	| '*' | '\n' | '\r' | '\128'..'\255' -> i
-	| _ -> comment_text s (i + 1) len
+external comment_text : string -> int -> int -> int = "haxe_comment_text" [@@noalloc]
+
+(* Keep the terminator and multibyte decoding in sedlex. *)
+let rec comment_ascii s i len offset =
+	let stop = comment_text s i len in
+	if stop > i then Buffer.add_substring buf s i (stop - i);
+	if stop = len then stop else
+	match String.unsafe_get s stop with
+	| ('\n' | '\r') as c ->
+		let next = stop + 1 in
+		let next = if c = '\r' && next < len && String.unsafe_get s next = '\n' then next + 1 else next in
+		add_line !cur (next + offset);
+		Buffer.add_substring buf s stop (next - stop);
+		comment_ascii s next len offset
+	| '*' when stop + 1 = len || String.unsafe_get s (stop + 1) <> '/' ->
+		Buffer.add_substring buf s stop 1;
+		comment_ascii s (stop + 1) len offset
+	| _ -> stop
 
 let rec skip_header lexbuf =
 	match%sedlex lexbuf with
@@ -672,15 +685,10 @@ let rec read_token lexbuf =
 	| _ -> invalid_char lexbuf
 
 and comment lexbuf =
-	(* Copy runs of plain ASCII without marking each character. Leave line
-	   breaks, terminators and UTF-8 decoding to the lexer. *)
+	(* Copy ASCII runs and track newlines before restarting the automaton. *)
 	(match lexbuf with
 	| Source b ->
-		let stop = comment_text b.text b.byte b.length in
-		if stop <> b.byte then begin
-			Buffer.add_substring buf b.text b.byte (stop - b.byte);
-			b.byte <- stop
-		end
+		b.byte <- comment_ascii b.text b.byte b.length b.offset
 	| Fallback _ -> ());
 	match%sedlex lexbuf with
 	| eof -> raise Exit
