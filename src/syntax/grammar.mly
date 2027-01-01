@@ -1365,15 +1365,28 @@ and arrow_first_param e s =
 	| _ ->
 		serror())
 
-and expr = parser
-	| [< (name,params,p) = parse_meta_entry; s >] ->
-		begin try
-			make_meta name params (secure_expr s) p
-		with
-		| Stream.Failure | Stream.Error _ when !in_display_file ->
-			let e = EConst (Ident "null"),null_pos in
-			make_meta name params e p
+(* Only @ starts metadata. A token read can itself raise Stream.Failure
+   (e.g. in #if), so retry all plain alternatives, including constants. *)
+and expr s = match Stream.peek s with
+	| Some (Const c,p) ->
+		Stream.junk s;
+		expr_next (EConst c,p) s
+	| Some (At,_) ->
+		begin match parse_meta_entry s with
+		| exception Stream.Failure -> expr_plain s
+		| name,params,p ->
+			begin try
+				make_meta name params (secure_expr s) p
+			with
+			| Stream.Failure | Stream.Error _ when !in_display_file ->
+				let e = EConst (Ident "null"),null_pos in
+				make_meta name params e p
+			end
 		end
+	| _ -> expr_plain s
+	| exception Stream.Failure -> expr_plain s
+
+and expr_plain = parser
 	| [< '(Binop OpLt,p1) >] ->
 		handle_xml_literal p1
 	| [< '(BrOpen,p1); s >] ->
