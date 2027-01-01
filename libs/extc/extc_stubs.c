@@ -666,7 +666,7 @@ CAMLprim value haxe_prefetch_dce(value site, value earlier) {
  * also requests the third field of a texpr (its source position). */
 static inline value prefetch_expr_block(value el, int positions) {
 #if defined(__GNUC__) || defined(__clang__)
-	if (Is_block(el) && Is_block(Field(el, 1))) {
+	if (Is_block(el) && (!positions || Is_block(Field(el, 1)))) {
 		prefetch_block_lines(el);
 		value stop = el;
 		for (int i = 0; i < 48 && Is_block(stop); ++i) {
