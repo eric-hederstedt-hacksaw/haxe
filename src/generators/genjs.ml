@@ -543,9 +543,13 @@ let fun_block ctx f p =
 	) f.tf_expr f.tf_args in
 	e
 
+(* Most nested blocks can reuse the same immutable indentation. *)
+let indentation = Array.init 17 (fun n -> String.make n '\t')
+
 let open_block ctx =
 	let oldt = ctx.tabs in
-	ctx.tabs <- "\t" ^ ctx.tabs;
+	let depth = String.length oldt + 1 in
+	ctx.tabs <- (if depth < Array.length indentation then indentation.(depth) else "\t" ^ oldt);
 	(fun() -> ctx.tabs <- oldt)
 
 let rec needs_switch_break e =
