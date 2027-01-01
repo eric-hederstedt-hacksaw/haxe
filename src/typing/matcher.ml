@@ -961,7 +961,30 @@ module Useless = struct
 		) [] cases)
 end
 
-module DtTable = Hashtbl.Make(Decision_tree)
+(* A structural hash here can traverse types and nested decision trees.
+   Share it only between a lookup and its immediate insertion. In
+   particular a later resize must hash the live tree again. *)
+module DecisionKey = struct
+	open Decision_tree
+	type t = {tree : Decision_tree.t; mutable digest : int}
+
+	let make tree = {tree; digest = Decision_tree.hash tree}
+
+	let equal a b =
+		(* Texpr.equal can force lazy type parameters. *)
+		begin match a.tree,b.tree with
+		| Switch _,Switch _ | Bind(_ :: _,_),Bind(_ :: _,_) ->
+			a.digest <- -1;
+			b.digest <- -1
+		| _ -> ()
+		end;
+		Decision_tree.equal a.tree b.tree
+
+	let hash k =
+		if k.digest < 0 then Decision_tree.hash k.tree else k.digest
+end
+
+module DecisionTable = Hashtbl.Make(DecisionKey)
 
 module Compile = struct
 	open Typecore
@@ -974,18 +997,20 @@ module Compile = struct
 
 	type matcher_context = {
 		ctx : typer;
-		dt_table : dt DtTable.t;
+		dt_table : dt DecisionTable.t;
 		match_pos : pos;
 		match_debug : bool;
 		mutable dt_count : int;
 	}
 
 	let rec hashcons mctx dt p =
+		let key = DecisionKey.make dt in
 		try
-			DtTable.find mctx.dt_table dt
+			DecisionTable.find mctx.dt_table key
 		with Not_found ->
 			let dti = {dt_t = dt; dt_i = mctx.dt_count; dt_pos = p; dt_goto_target = false; dt_texpr = None } in
-			DtTable.add mctx.dt_table dt dti;
+			DecisionTable.add mctx.dt_table key dti;
+			key.digest <- -1;
 			mctx.dt_count <- mctx.dt_count + 1;
 			dti
 
@@ -1272,7 +1297,7 @@ module Compile = struct
 		let mctx = {
 			ctx = ctx;
 			match_debug = match_debug;
-			dt_table = DtTable.create 7;
+			dt_table = DecisionTable.create 7;
 			match_pos = p;
 			dt_count = 0;
 		} in
@@ -1539,12 +1564,14 @@ module TexprConverter = struct
 							| None -> None
 						) cases in
 						let group cases =
-							let h = DtTable.create 0 in
+							let h = DecisionTable.create 0 in
 							List.iter (fun (con,dt,params) ->
-								let l,_,_ = try DtTable.find h dt.dt_t with Not_found -> [],dt,params in
-								DtTable.replace h dt.dt_t (con :: l,dt,params)
+								let key = DecisionKey.make dt.dt_t in
+								let l,_,_ = try DecisionTable.find h key with Not_found -> [],dt,params in
+								DecisionTable.replace h key (con :: l,dt,params);
+								key.digest <- -1
 							) cases;
-							DtTable.fold (fun _ (cons,dt,params) acc -> (cons,dt,params) :: acc) h []
+							DecisionTable.fold (fun _ (cons,dt,params) acc -> (cons,dt,params) :: acc) h []
 						in
 						let cases = group cases in
 						let cases = List.sort (fun (cons1,_,_) (cons2,_,_) -> match cons1,cons2 with
