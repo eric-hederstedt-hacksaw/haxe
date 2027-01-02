@@ -146,6 +146,11 @@ type lexer_file = {
 	mutable lsorted : bool;
 	mutable llast : int;
 	mutable llastindex : int;
+	mutable lwatch : line_watch option;
+}
+
+and line_watch = {
+	mutable token : unit ref option;
 }
 
 let make_file file =
@@ -159,9 +164,36 @@ let make_file file =
 		lsorted = true;
 		llast = max_int;
 		llastindex = 0;
+		lwatch = None;
 	}
 
+(* All aliases of a line array share its invalidation cell. An append
+   through a shorter snapshot can overwrite the prefix of a longer one,
+   even when the latter's length and array identity are unchanged. *)
+let share_lines f =
+	match f.lwatch with
+	| Some watch -> watch
+	| None ->
+		let watch = {token = None} in
+		f.lwatch <- Some watch;
+		watch
+
+let watch_lines f =
+	let watch = share_lines f in
+	match watch.token with
+	| Some token -> token
+	| None ->
+		let token = ref () in
+		watch.token <- Some token;
+		token
+
+let same_lines f token = match f.lwatch with
+	| Some {token = Some current} -> current == token
+	| _ -> false
+
 let copy_file source dest =
+	ignore (share_lines source);
+	dest.lwatch <- source.lwatch;
 	dest.lline <- source.lline;
 	dest.lmaxline <- source.lmaxline;
 	(* Parsing a string can append lines. A snapshot only needs the length
@@ -280,8 +312,13 @@ let add_line f offset =
 	if i = Array.length f.llines then begin
 		let lines = Array.make (max 16 (i * 2)) 0 in
 		Array.blit f.llines 0 lines 0 i;
+		(* Only the writer moves to the new array. Existing snapshots
+		   still refer to the unmodified old array. *)
+		f.lwatch <- None;
 		f.llines <- lines
-	end;
+	end else (match f.lwatch with
+		| Some ({token = Some _} as watch) -> watch.token <- None
+		| _ -> ());
 	if offset < f.llines.(i - 2) then f.lsorted <- false;
 	f.lline <- f.lline + 1;
 	f.llines.(i) <- offset;

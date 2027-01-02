@@ -56,34 +56,57 @@ let check_module_type com mt p = match mt with
 	| TEnumDecl en -> check_enum com en p
 	| _ -> ()
 
-let iter_sites class_field field cls other e =
-	let rec expr e = match e.eexpr with
-		| TConst _ | TLocal _ | TIdent _ | TContinue | TBreak ->
-			()
-		| TField(e1,fa) ->
-			expr e1;
-			begin match fa with
-			| FStatic(c,cf) | FInstance(c,_,cf) | FClosure(Some (c,_),cf) -> class_field c cf e.epos
-			| FAnon cf | FClosure(None,cf) -> field cf e.epos
-			| FEnum _ -> other e
-			| FDynamic _ -> ()
-			end
-		| TNew(_,_,el) ->
-			List.iter expr el;
-			other e
-		| TTypeExpr (TClassDecl c) | TCast(_,Some (TClassDecl c)) ->
-			cls c e.epos
-		| TTypeExpr _ | TCast(_,Some _) ->
-			other e
-		| TMeta((Meta.Deprecated,_,_),e1) ->
-			other e;
-			expr e1
-		| TBlock el ->
-			prefetch_block el;
-			List.iter expr el
-		| _ ->
-			Type.iter expr e
-	in
+let[@inline] visit_site (record : texpr -> unit) class_field field cls other expr e = match e.eexpr with
+	| TConst _ | TLocal _ | TIdent _ | TContinue | TBreak ->
+		()
+	| TField(e1,fa) ->
+		expr e1;
+		begin match fa with
+		| FStatic(c,cf) | FInstance(c,_,cf) | FClosure(Some (c,_),cf) -> class_field c cf e.epos
+		| FAnon cf | FClosure(None,cf) -> field cf e.epos
+		| FEnum _ -> other e
+		| FDynamic _ -> ()
+		end
+	| TNew(_,_,el) ->
+		record e;
+		List.iter expr el;
+		other e
+	| TCast(_,Some (TClassDecl c)) ->
+		record e;
+		cls c e.epos
+	| TCast(_,Some _) ->
+		record e;
+		other e
+	| TTypeExpr (TClassDecl c) ->
+		cls c e.epos
+	| TTypeExpr _ ->
+		other e
+	| TMeta((Meta.Deprecated,_,_),e1) ->
+		other e;
+		expr e1
+	| TBlock el ->
+		record e;
+		prefetch_block el;
+		List.iter expr el
+	| TCall(callee,el) ->
+		record e;
+		expr callee;
+		List.iter expr el
+	| TVar(_,Some init) ->
+		record e;
+		expr init
+	| TFor _ | TArrayDecl _ | TObjectDecl _ | TTry _ | TSwitch _ ->
+		record e;
+		Type.iter expr e
+	| _ ->
+		Type.iter expr e
+
+let iter_sites record class_field field cls other e =
+	let rec expr e = visit_site record class_field field cls other expr e in
+	expr e
+
+let iter_plain class_field field cls other e =
+	let rec expr e = visit_site ignore class_field field cls other expr e in
 	expr e
 
 let check_other_site com e = match e.eexpr with
@@ -108,8 +131,11 @@ let check_class_field com c cf p =
 	check_class com c p;
 	check_cf com cf p
 
+let check_expr record com e =
+	iter_sites record (check_class_field com) (check_cf com) (check_class com) (check_other_site com) e
+
 let run_on_expr com e =
-	iter_sites (check_class_field com) (check_cf com) (check_class com) (check_other_site com) e
+	iter_plain (check_class_field com) (check_cf com) (check_class com) (check_other_site com) e
 
 external prefetch_sites : texpr array -> unit = "haxe_prefetch_js_field" [@@noalloc]
 
@@ -157,7 +183,7 @@ let add items x = match !items with
 	| last :: _ when last == x -> ()
 	| _ -> items := x :: !items
 
-let run_on_field dctx cf =
+let visit_field fresh dctx cf =
 	match cf.cf_expr with
 	| Some e when not (deprecated cf.cf_meta) ->
 		let dctx = {dctx with field_meta = cf.cf_meta} in
@@ -183,7 +209,7 @@ let run_on_field dctx cf =
 					end;
 					check_other_site dctx e
 				in
-				iter_sites
+				iter_plain
 					(fun c cf p -> add classes c; add fields cf; check_class_field dctx c cf p)
 					(fun cf p -> add fields cf; check_cf dctx cf p)
 					(fun c p -> add classes c; check_class dctx c p)
@@ -198,24 +224,39 @@ let run_on_field dctx cf =
 				}
 			end
 		| _ ->
-			run_on_expr dctx e
+			fresh dctx e
 		end
+	| _ ->
+		()
+
+let recording_field record finish =
+	let fresh dctx e =
+		check_expr record dctx e;
+		finish e
+	in
+	visit_field fresh
+
+let plain_field dctx cf = visit_field run_on_expr dctx cf
+
+let[@inline] visit_type run_on_field dctx t = match t with
+	| TClassDecl c when not (Meta.has Meta.Deprecated c.cl_meta) ->
+		let dctx = {dctx with class_meta = c.cl_meta} in
+		if c.cl_module.m_extra.m_processed = 0 then prefetch_field_exprs c;
+		(match c.cl_constructor with None -> () | Some cf -> run_on_field dctx cf);
+		(match c.cl_init with None -> () | Some e -> run_on_expr dctx e);
+		List.iter (run_on_field dctx) c.cl_ordered_statics;
+		List.iter (run_on_field dctx) c.cl_ordered_fields;
 	| _ ->
 		()
 
 let run com =
 	let dctx = create_context com in
-	List.iter (fun t -> match t with
-		| TClassDecl c when not (Meta.has Meta.Deprecated c.cl_meta) ->
-			let dctx = {dctx with class_meta = c.cl_meta} in
-			if c.cl_module.m_extra.m_processed = 0 then prefetch_field_exprs c;
-			(match c.cl_constructor with None -> () | Some cf -> run_on_field dctx cf);
-			(match c.cl_init with None -> () | Some e -> run_on_expr dctx e);
-			List.iter (run_on_field dctx) c.cl_ordered_statics;
-			List.iter (run_on_field dctx) c.cl_ordered_fields;
-		| _ ->
-			()
-	) com.types
+	List.iter (fun t -> visit_type plain_field dctx t) com.types
+
+let run_recording record finish com =
+	let dctx = create_context com in
+	let field = recording_field record finish in
+	List.iter (fun t -> visit_type field dctx t) com.types
 
 let check_is com cl_meta cf_meta name meta p =
 	if name = "is" && is_next com && not (Meta.has Meta.Deprecated meta) then

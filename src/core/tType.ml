@@ -44,6 +44,9 @@ type module_cache_state =
 	| MSBad of module_skip_reason
 	| MSUnknown
 
+(* Generator-specific data owned by a saved expression. *)
+type saved_output = ..
+
 type t =
 	| TMono of tmono
 	| TEnum of tenum * tparams
@@ -239,6 +242,7 @@ and saved_field_expr = {
 	mutable se_deprecation_sites : deprecation_targets option;
 	mutable se_dce_sites : dce_site array option;
 	se_js_hints : texpr array;
+	mutable se_generated : saved_output option;
 	se_locals : tvar list option;
 }
 

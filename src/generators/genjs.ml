@@ -66,6 +66,8 @@ type ctx = {
 	mutable in_value : tvar option;
 	mutable in_loop : bool;
 	mutable id_counter : int;
+	mutable open_values : int;
+	mutable recording : string list option;
 	mutable type_accessor : module_type -> string;
 	mutable separator : bool;
 	mutable found_expose : bool;
@@ -141,9 +143,12 @@ let es5kwds = [
 	"true"; "try"; "typeof"; "var"; "void"; "while"; "with"; "yield"
 ]
 
+let modern_keywords = ref false
+
 let setup_kwds com =
 	Keywords.reset kwds;
 	let es_version = get_es_version com in
+	modern_keywords := es_version >= 5;
 	let lst = if es_version >= 5 then es5kwds else es3kwds in
 	List.iter (Keywords.add kwds) lst
 
@@ -175,7 +180,8 @@ let valid_js_ident s =
 let bracket_field s = "[\"" ^ s ^ "\"]"
 let field s = if valid_js_ident s then "." ^ s else bracket_field s
 let ident s = if is_keyword s then "$" ^ s else s
-let check_var_declaration v = if String.length v.v_name >= 3 && Keywords.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
+let needs_rename n = String.length n >= 3 && Keywords.mem kwds2 n
+let check_var_declaration v = if needs_rename v.v_name then v.v_name <- "$" ^ v.v_name
 
 let anon_field s = if is_keyword s || not (valid_js_ident s) then "'" ^ s ^ "'" else s
 let static_field_name ctx c f =
@@ -205,7 +211,11 @@ let module_field_expose_path mpath f =
 		(dot_path mpath) ^ "." ^ f.cf_name
 
 let has_feature ctx = Common.has_feature ctx.com
-let add_feature ctx = Common.add_feature ctx.com
+let add_feature ctx name =
+	Common.add_feature ctx.com name;
+	match ctx.recording with
+	| None -> ()
+	| Some names -> ctx.recording <- Some (name :: names)
 
 let unsupported p = abort "This expression cannot be compiled to Javascript" p
 
@@ -1170,7 +1180,7 @@ and gen_expr_body ctx e =
 	| TIdent s ->
 		spr ctx s
 
-and gen_function ?(keyword="function") ctx f pos =
+and gen_function ?(keyword="function") ?emit ctx f pos =
 	let old = ctx.in_value, ctx.in_loop in
 	ctx.in_value <- None;
 	ctx.in_loop <- false;
@@ -1212,7 +1222,10 @@ and gen_function ?(keyword="function") ctx f pos =
 	spr ctx "(";
 	spr ctx (String.concat "," args);
 	spr_token ctx ") ";
-	gen_expr ctx (fun_block ctx f pos);
+	let body = fun_block ctx f pos in
+	(match emit with
+	| None -> gen_expr ctx body
+	| Some emit -> emit ctx f body);
 	ctx.in_value <- fst old;
 	ctx.in_loop <- snd old;
 	ctx.separator <- true
@@ -1242,6 +1255,7 @@ and assign_value ctx e =
 	mk (TBinop (Ast.OpAssign,mk (TLocal v) t_dynamic e.epos,e)) e.etype e.epos
 
 and open_value ctx pos =
+	ctx.open_values <- ctx.open_values + 1;
 	let old_value = ctx.in_value and old_loop = ctx.in_loop in
 	let r = alloc_var VGenerated "$r" t_dynamic pos in
 	ctx.in_value <- Some r;
@@ -1490,6 +1504,433 @@ let prefetch_field cf e =
 		prefetch_js_field saved.se_js_hints
 	| _ -> ()
 
+(* Cache only the bytes of a function body. Always emit its header, so
+   resolution of rest arguments and declaration checks remain live. *)
+type static_kind = Module | Global | Syntax | Library | Ordinary
+
+(* Guards are built in reverse visit order. Keep the link in the
+   guard itself, so no cons cell or large array is needed per scan. *)
+type body_guard =
+	| EndGuards
+	| Literal of string * string * body_guard
+	| LocalName of tvar * string * body_guard
+	| Declaration of tvar * string * body_guard
+	| FieldName of tclass_field * string * bool * body_guard
+	| StaticOwner of tclass * static_kind * body_guard
+	| ParentClass of tclass * body_guard
+	| PlainArgument of tvar * body_guard
+	| EnumName of tenum_field * string * body_guard
+	| ParameterName of tenum_field * int * string * body_guard
+	| PushOwner of tclass * bool * body_guard
+	| NewExpr of tclass * bool * bool * body_guard
+
+type body_source = {
+	name : string;
+	spelling : string;
+	index : int;
+	lines : Lexer.lexer_file;
+	revision : unit ref;
+	count : int;
+	before : int;
+	first : int;
+	mutable after : int;
+	mutable final : int;
+}
+
+type cursor = {
+	last : sourcemap_pos;
+	col : int;
+	start : int;
+	comma : bool;
+	source_key : (string * (int * Lexer.lexer_file)) option;
+}
+
+type saved_output +=
+	| AlwaysEmit
+	| SavedBody of {
+		tabs : string;
+		arrays : bool;
+		current : sourcemap_pos;
+		initial : cursor;
+		files : body_source list;
+		checks : body_guard;
+		accesses : (module_type * string) list;
+		features : string list;
+		code : string;
+		mappings : string;
+		pending : int;
+		capacity : int;
+		remaining : int;
+		last : cursor;
+	}
+
+let cursor smap = {
+	last = smap.source_last_pos;
+	col = smap.output_current_col;
+	start = smap.output_last_col;
+	comma = smap.print_comma;
+	source_key = smap.last_source;
+}
+
+let same_position p q =
+	p.source == q.source && p.file = q.file && p.line = q.line && p.col = q.col &&
+	(p == unmapped) = (q == unmapped)
+
+let same_cursor smap pos =
+	same_position smap.source_last_pos pos.last &&
+	smap.output_current_col = pos.col && smap.output_last_col = pos.start && smap.print_comma = pos.comma &&
+	match smap.last_source,pos.source_key with
+	| None,None -> true
+	| Some (n,(i,l)),Some (n',(i',l')) -> n == n' && i = i' && l == l'
+	| _ -> false
+
+let self_call c = match c.cl_constructor with
+	| Some f -> Meta.has Meta.SelfCall f.cf_meta
+	| None -> false
+
+let static_kind c = match c.cl_kind,c.cl_path with
+	| KModuleFields _,_ -> Module
+	| _,([], "") -> Global
+	| _,(["js"],"Syntax") -> Syntax
+	| _,(["js"],"Lib") -> Library
+	| _ -> Ordinary
+
+let array_path c = c.cl_path = ([], "Array")
+
+(* Object-style enum access prints a parameter name from the current
+   constructor signature. Array-style access uses only the index. *)
+let parameter_name f i =
+	match f.ef_type with
+	| TFun(args,_) when i >= 0 ->
+		(match List.nth_opt args i with
+		| Some (name,_,_) -> name
+		| None -> raise_notrace Exit)
+	| _ -> raise_notrace Exit
+
+(* Only the final argument with no default can trigger a rest-argument
+   rewrite. A pending lazy or a typedef must go through gen_function;
+   never force a type while validating a saved body. *)
+let plain_argument v =
+	let rec ready depth t = match t with
+		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t}
+		| TAbstract({a_path = [],"Null"},[t]) -> depth > 0 && ready (depth - 1) t
+		| TLazy _ | TType _ -> false
+		| _ -> not (ExtType.is_rest t)
+	in
+	ready 8 v.v_type
+
+let rec valid_guard ctx = function
+	| EndGuards -> true
+	| PlainArgument(v,rest) -> plain_argument v && valid_guard ctx rest
+	| Literal(s,n,rest) -> String.equal s n && valid_guard ctx rest
+	| LocalName(v,n,rest) -> String.equal v.v_name n && valid_guard ctx rest
+	(* A Node.js request can reserve additional names between generations. *)
+	| Declaration(v,n,rest) -> String.equal v.v_name n && not (needs_rename n) && valid_guard ctx rest
+	| FieldName(f,n,self,rest) ->
+		String.equal f.cf_name n && Meta.has Meta.SelfCall f.cf_meta = self && valid_guard ctx rest
+	| StaticOwner(c,kind,rest) -> static_kind c = kind && valid_guard ctx rest
+	| ParentClass(c,rest) ->
+		(match ctx.current.cl_super with Some (p,_) -> p == c | None -> false) && valid_guard ctx rest
+	| EnumName(f,n,rest) -> String.equal f.ef_name n && valid_guard ctx rest
+	| ParameterName(f,i,n,rest) ->
+		(match parameter_name f i with
+		| name -> String.equal name n
+		| exception Exit -> false) && valid_guard ctx rest
+	| PushOwner(c,arr,rest) -> array_path c = arr && valid_guard ctx rest
+	| NewExpr(c,arr,self,rest) -> array_path c = arr && self_call c = self && valid_guard ctx rest
+
+(* A type spelling depends on live metadata, flattening and the path cache.
+   Repeat the actual accessor calls in order. A failed check must leave the
+   ordinary generator with its original cache, even on a slot collision. *)
+let valid_accesses ctx = function
+	| [] -> true
+	| accesses ->
+		let paths = Array.copy ctx.paths in
+		match List.for_all (fun (t,n) -> String.equal (ctx.type_accessor t) n) accesses with
+		| true -> true
+		| false | exception Invalid_argument _ ->
+			Array.blit paths 0 ctx.paths 0 (Array.length paths);
+			false
+		| exception exn ->
+			Array.blit paths 0 ctx.paths 0 (Array.length paths);
+			raise exn
+
+let valid_source smap s =
+	String.equal s.name s.spelling &&
+	match Hashtbl.find smap.sources_hash s.name with
+	| i,l ->
+		i = s.index && l == s.lines && Lexer.same_lines l s.revision && l.lcount = s.count &&
+		l.lsorted && l.lmaxline = l.lline && l.lcached = s.count && l.llast = s.before && l.llastindex = s.first
+	| exception Not_found -> false
+
+(* Strings can alias bytes held by a macro resource. A pointer to the
+   original literal or name is not a snapshot of its contents. *)
+let snapshot s = Bytes.unsafe_to_string (Bytes.of_string s)
+
+let guards ctx smap arrays body =
+	let guards = ref EndGuards and files = ref [] in
+	(* During this read-only walk, the same object cannot change between
+	   two reads. Index already emitted guards, not mutable names or IDs.
+	   A collision only adds a redundant check. A local read by itself
+	   does not cover the reserved-name test at a later declaration. *)
+	let recent = Array.make 32 EndGuards in
+	let remember i item =
+		guards := item;
+		recent.(i) <- item
+	in
+	let require b = if not b then raise_notrace Exit in
+	let budget = ref 65536 and nodes = ref 4096 in
+	let save s =
+		budget := !budget - String.length s;
+		require (!budget >= 0);
+		snapshot s
+	in
+	let rec known name = function
+		| [] -> false
+		| s :: rest -> s.name == name || known name rest
+	in
+	let source name =
+		if not (known name !files) then begin
+			require (List.length !files < 16);
+			let index,l = try Hashtbl.find smap.sources_hash name with Not_found -> raise_notrace Exit in
+			require (l.Lexer.lline = l.lmaxline && l.lcached = l.lcount && l.lsorted);
+			files := {name;spelling = save name;index;lines = l;revision = Lexer.watch_lines l;count = l.lcount;
+				before = l.llast;first = l.llastindex;after = 0;final = 0} :: !files
+		end
+	in
+	let local v declare =
+		let i = v.v_id land 31 in
+		match recent.(i) with
+		| Declaration(w,_,_) when v == w -> ()
+		| LocalName(w,_,_) when not declare && v == w -> ()
+		| _ ->
+			let name = save v.v_name in
+			if declare then begin
+				require (not (needs_rename v.v_name));
+				remember i (Declaration(v,name,!guards))
+			end else
+				remember i (LocalName(v,name,!guards))
+	in
+	let field f =
+		let i = f.cf_pos.pmin land 31 in
+		match recent.(i) with
+		| FieldName(g,_,_,_) when f == g -> ()
+		| _ -> remember i (FieldName(f,save f.cf_name,Meta.has Meta.SelfCall f.cf_meta,!guards))
+	in
+	let literal s = guards := Literal(s,save s,!guards) in
+	(* Walk the actual body, independently of how long its prefetch prefix
+	   is. Reject constructs that can query features, force types, allocate
+	   variables, warn or depend on additional generator state. *)
+	let rec visit e =
+		decr nodes;
+		require (!nodes >= 0);
+		if e.epos.pmin >= 0 then source e.epos.pfile;
+		(match e.eexpr with
+		| TFunction fn ->
+			let rec arguments = function
+				| [] -> ()
+				| (v,default) :: rest ->
+					decr nodes;
+					require (!nodes >= 0);
+					local v true;
+					(match default with
+					| None when rest = [] ->
+						require (plain_argument v);
+						guards := PlainArgument(v,!guards)
+					| None | Some {eexpr = TConst TNull} -> ()
+					(* Default expressions are outside Type.iter. The generated
+					   comparison and assignment refer to this parameter. *)
+					| Some value -> visit value);
+					arguments rest
+			in
+			arguments fn.tf_args
+		| TConst TSuper ->
+			(* Accessor checks cover the spelling of this specific parent. *)
+			(match ctx.current.cl_super with
+			| Some (c,_) -> guards := ParentClass(c,!guards)
+			| None -> raise_notrace Exit)
+		| TIdent s ->
+			(* Intrinsics can query features, warn, or read resources. *)
+			require (String.length s = 0 || (s.[0] <> '_' && s.[0] <> '`'));
+			literal s
+		| TFor _
+		| TCast(_,Some _) | TMeta((Meta.LoopLabel,_,_),_) ->
+			raise_notrace Exit
+		| TEnumParameter(_,f,i) ->
+			if not arrays then guards := ParameterName(f,i,save (parameter_name f i),!guards)
+		| TLocal v -> local v false
+		| TConst (TString s | TFloat s) -> literal s
+		| TObjectDecl fl -> List.iter (fun ((name,_,_),_) -> literal name) fl
+		| TVar(v,_) -> local v true
+		| TTry(_,catches) -> List.iter (fun (v,_) -> local v true) catches
+		| TField(_,fa) ->
+			require (not (is_iterator_field_access fa));
+			(match fa with
+			| FDynamic s -> literal s
+			| FEnum(_,f) -> guards := EnumName(f,save f.ef_name,!guards)
+			| FInstance(_,_,f) | FAnon f -> field f
+			| FStatic(c,f) ->
+				let kind = static_kind c in
+				(* Interpolation can report errors. Module fields and exception
+				   helpers read additional metadata or the current catch stack. *)
+				require (match kind,f.cf_name with
+					| Module,_ | Syntax,"code" | Library,("rethrow" | "getOriginalException")
+					| _,("name" | "length") -> false
+					| _ -> true);
+				let i = c.cl_pos.pmin land 31 in
+				(match recent.(i) with
+				| StaticOwner(d,_,_) when c == d -> ()
+				| _ -> remember i (StaticOwner(c,kind,!guards)));
+				field f
+			| FClosure(owner,f) ->
+				field f;
+				(match owner with
+				| Some (c,_) when f.cf_name = "push" -> guards := PushOwner(c,array_path c,!guards)
+				| _ -> ()))
+		| TNew(c,_,_) ->
+			let i = c.cl_pos.pmin land 31 in
+			(match recent.(i) with
+			| NewExpr(d,_,_,_) when c == d -> ()
+			| _ -> remember i (NewExpr(c,array_path c,self_call c,!guards)))
+		| TTypeExpr _ | TConst _ | TArray _ | TBinop _ | TParenthesis _ | TArrayDecl _ | TCall _
+		| TUnop _ | TBlock _ | TIf _ | TWhile _ | TSwitch _ | TReturn _ | TBreak | TContinue
+		| TThrow _ | TCast(_,None) | TMeta _ | TEnumIndex _ -> ());
+		iter visit e
+	in
+	try
+		(match smap.last_source with
+		| None -> ()
+		| Some (name,(i,l)) ->
+			source name;
+			let s = List.hd !files in
+			require (s.index = i && s.lines == l));
+		visit body;
+		Some (!files,!guards,!budget)
+	with Exit -> None
+
+let capture_source s =
+	s.after <- s.lines.Lexer.llast;
+	s.final <- s.lines.Lexer.llastindex
+
+let replay_source s =
+	s.lines.Lexer.llast <- s.after;
+	s.lines.Lexer.llastindex <- s.final
+
+let appended buf n = Rbuffer.sub buf n (Rbuffer.length buf - n)
+
+let mapping_length smap = Rbuffer.length smap.mappings + smap.mapping_pos
+
+let appended_mappings smap start =
+	let split = Rbuffer.length smap.mappings in
+	if start < split then
+		appended smap.mappings start ^ Bytes.sub_string smap.mapping_buf 0 smap.mapping_pos
+	else
+		Bytes.sub_string smap.mapping_buf (start - split) (smap.mapping_pos - (start - split))
+
+(* A shifted window is safe when all segments fit with the encoder's
+   full reserve. Otherwise require the exact original buffer boundary. *)
+let fits smap n = smap.mapping_pos + n <= Bytes.length smap.mapping_buf - 53
+
+let replay_mappings smap text remaining =
+	let n = String.length text in
+	if fits smap n || smap.mapping_pos + n = remaining then begin
+		Bytes.blit_string text 0 smap.mapping_buf smap.mapping_pos n;
+		smap.mapping_pos <- smap.mapping_pos + n
+	end else begin
+		flush_mappings smap;
+		Rbuffer.add_substring smap.mappings text 0 (n - remaining);
+		Bytes.blit_string text (n - remaining) smap.mapping_buf 0 remaining;
+		smap.mapping_pos <- remaining
+	end
+
+(* Record writes, not syntax: a closure in a null comparison is not
+   bound, while an Array.push closure enables two helpers in order.
+   The guard walk excludes all feature queries and user callbacks. *)
+let record_features ctx f =
+	let old = ctx.recording in
+	ctx.recording <- Some [];
+	match f () with
+	| () ->
+		let names = ctx.recording in
+		ctx.recording <- old;
+		(match names with Some l -> List.rev l | None -> assert false)
+	| exception exn ->
+		ctx.recording <- old;
+		raise exn
+
+let emit_body saved smap ctx e =
+	let hints = saved.se_js_hints in
+	let ordinary () = prefetch_js_field hints; gen_expr ctx e in
+	let enum = Common.defined ctx.com Define.JsEnumsAsArrays in
+	match saved.se_generated with
+	| Some (SavedBody {tabs;arrays;current;initial;files;checks;accesses;features;code;mappings;pending;capacity;remaining;last})
+		when !modern_keywords && tabs = ctx.tabs && arrays = enum && same_position current smap.current_expr &&
+			(fits smap (String.length mappings) || pending = smap.mapping_pos && capacity = Bytes.length smap.mapping_buf) &&
+			same_cursor smap initial && List.for_all (valid_source smap) files &&
+			valid_guard ctx checks && valid_accesses ctx accesses ->
+		List.iter (add_feature ctx) features;
+		Rbuffer.add_string ctx.buf code;
+		replay_mappings smap mappings remaining;
+		ctx.separator <- false;
+		smap.output_current_col <- last.col;
+		smap.output_last_col <- last.start;
+		smap.source_last_pos <- last.last;
+		smap.print_comma <- last.comma;
+		smap.last_source <- last.source_key;
+		List.iter replay_source files
+	| Some _ -> ordinary ()
+	| None when not !modern_keywords -> ordinary ()
+	| None ->
+		prefetch_js_field hints;
+		match guards ctx smap enum e with
+		| None -> saved.se_generated <- Some AlwaysEmit; gen_expr ctx e
+		| Some (files,checks,limit) ->
+			let values = ctx.open_values and initial = cursor smap in
+			let n = Rbuffer.length ctx.buf and m = mapping_length smap in
+			let current = smap.current_expr and pending = smap.mapping_pos in
+			let accessor = ctx.type_accessor and accesses = ref [] and budget = ref limit in
+			ctx.type_accessor <- (fun t ->
+				let s = accessor t in
+				if !budget >= 0 then begin
+					budget := !budget - String.length s;
+					if !budget >= 0 then accesses := (t,snapshot s) :: !accesses
+				end;
+				s
+			);
+			let features =
+				match record_features ctx (fun () -> gen_expr ctx e) with
+				| names -> ctx.type_accessor <- accessor; names
+				| exception exn -> ctx.type_accessor <- accessor; raise exn
+			in
+			if ctx.open_values <> values || ctx.separator || !budget < 0 ||
+				Rbuffer.length ctx.buf - n > 65536 || mapping_length smap - m > 65536 then
+				saved.se_generated <- Some AlwaysEmit
+			else begin
+				List.iter capture_source files;
+				let code = appended ctx.buf n and mappings = appended_mappings smap m in
+				saved.se_generated <- Some (SavedBody {
+					tabs = snapshot ctx.tabs; arrays = enum; current; initial; files; checks;
+					accesses = List.rev !accesses; features; code; mappings; pending; capacity = Bytes.length smap.mapping_buf;
+					remaining = smap.mapping_pos; last = cursor smap
+				})
+			end
+
+let gen_field_expr gen ctx c cf e =
+	match cf.cf_saved_expr,e.eexpr,ctx.smap with
+	| Some saved,TFunction fn,Some smap when e == saved.se_expr && ctx.es_version = 5 &&
+			Array.length saved.se_js_hints >= 16 && Array.length saved.se_js_hints < 4096 &&
+			c.cl_module.m_extra.m_processed <> 0 && c.cl_module.m_extra.m_processed < ctx.com.compilation_step ->
+		let mapping = add_mapping ctx e in
+		let emit ctx f body =
+			(* fun_block can prepend defaults from the original argument list.
+			   A rest rewrite instead replaces f and synthesizes identifiers. *)
+			if f == fn then emit_body saved smap ctx body
+			else (prefetch_field cf e; gen_expr ctx body)
+		in
+		gen_function ~emit ctx fn e.epos;
+		restore_mapping ctx mapping
+	| _ -> prefetch_field cf e; gen ctx e
+
 let gen_module_fields ctx m c fl =
 	List.iter (fun f ->
 		let name = module_field m f in
@@ -1532,8 +1973,7 @@ let gen_class_static_field ctx c cl_path f =
 			ctx.id_counter <- 0;
 			print ctx "%s = " path;
 			process_expose f.cf_meta (fun () -> (dot_path cl_path) ^ "." ^ f.cf_name) (fun s -> print ctx "$hx_exports%s = " (path_to_brackets s));
-			prefetch_field f e;
-			gen_value ctx e;
+			gen_field_expr gen_value ctx c f e;
 			newline ctx;
 		| _ ->
 			ctx.statics <- (c,f,e) :: ctx.statics
@@ -1558,8 +1998,7 @@ let gen_class_field ctx c f =
 		newprop ctx;
 		print ctx "%s: " (anon_field f.cf_name);
 		ctx.id_counter <- 0;
-		prefetch_field f e;
-		gen_value ctx e;
+		gen_field_expr gen_value ctx c f e;
 		ctx.separator <- false
 
 let generate_class___name__ ctx cl_path =
@@ -1622,8 +2061,7 @@ let generate_class_es3 ctx c =
 	end else begin
 		match c.cl_constructor with
 		| Some ({ cf_expr = Some e } as cf) ->
-			prefetch_field cf e;
-			gen_expr ctx e
+			gen_field_expr gen_expr ctx c cf e
 		| _ -> (print ctx "function() { }"); ctx.separator <- true
 	end;
 
@@ -2102,6 +2540,8 @@ let alloc_ctx com es_version =
 		in_value = None;
 		in_loop = false;
 		id_counter = 0;
+		open_values = 0;
+		recording = None;
 		type_accessor = (fun _ -> die "" __LOC__);
 		separator = false;
 		found_expose = false;

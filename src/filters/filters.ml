@@ -792,6 +792,113 @@ module ForRemap = struct
 			List.exists needs_remap_or_lazifier el
 		| _ -> check_expr_inline needs_remap_or_lazifier e
 
+	(* Recheck mutable types and declarations at the point of use. Only
+	   follow aliases that cannot force a lazy type or substitute parameters. *)
+	let rec uncertain impl depth t =
+		depth = 0 || match t with
+		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t}
+		| TAbstract({a_path = [],"Null"},[t])
+		| TType({t_params = []; t_type = t},_) -> uncertain impl (depth - 1) t
+		| TLazy _ | TType _ -> true
+		| TAbstract(a,_) -> if impl then a.a_impl <> None else Meta.has Meta.MultiType a.a_meta
+		| _ -> false
+
+	let rec receiver e = uncertain false 32 e.etype || match e.eexpr with
+		| TCast(e,None) -> receiver e
+		| TLocal {v_extra = Some {v_expr = Some e}} -> uncertain false 32 e.etype
+		| _ -> false
+
+	let rec callee e = match e.eexpr with
+		| TCast(e,None) -> callee e
+		| TField(e,_) -> receiver e
+		| _ -> false
+
+	let needs_filter = function
+		| TVar({v_kind = VExtractorVariable},Some _) | TNew({cl_kind = KAbstractImpl _},_,_) -> true
+		| TCall({eexpr = TField(e,FStatic({cl_path = [],"Std"},{cf_name = "string"}))},[arg]) ->
+			uncertain true 32 arg.etype || receiver e
+		| TCall(e,_) -> callee e
+		| _ -> false
+
+	(* Index only whole immutable bodies. A cast with a target type hides
+	   its operand from deprecation checking. Long lists are copied even
+	   by an identity map and must go through the ordinary filters. *)
+	let create_checks () =
+		(* Avoid allocating the index for small incremental compilations. *)
+		let warmup = ref 32 and complete = ref false in
+		let table = ref [||] and sites = ref [||] in
+		let slot e = (e.epos.pmin lxor (e.epos.pmax * 65599)) land 32767 in
+		(* Each complete range is the original root, the live sites, and
+		   a private terminator. Roll back incomplete ranges on overflow. *)
+		let stop = mk TBreak t_dynamic null_pos in
+		let first = ref 0 and last = ref 1 in
+		let add site =
+			if !last + 1 >= Array.length !sites then complete := false else begin
+				!sites.(!last) <- site;
+				incr last
+			end
+		in
+		let long l = List.compare_length_with l Texpr.map_expr_list_limit > 0 in
+		let record site = if !complete then match site.eexpr with
+			| TFor _ | TCast(_,Some _) ->
+				complete := false
+			| TTry(_,l) -> if long l then complete := false
+			| TObjectDecl l -> if long l then complete := false
+			| TSwitch(_,l,_) ->
+				if long l || List.exists (fun (el,_) -> long el) l then complete := false
+			| TCall({eexpr = TField(e,fa)},el) ->
+				if long el then complete := false
+				else if (match fa,el with
+					| FStatic _,[{etype = TAbstract _ | TType _ | TLazy _ | TMono _}] -> true
+					| _ -> false)
+					|| (match e.eexpr with TLocal _ | TCast(_,None) -> true | _ -> false)
+					|| (match e.etype with TMono _ | TLazy _ | TType _ | TAbstract _ -> true | _ -> false)
+				then add site
+			| TCall({eexpr = TCast(_,None)},el) | TNew(_,_,el) ->
+				if long el then complete := false else add site
+			| TVar(_,Some _) -> add site
+			| TBlock el | TArrayDecl el | TCall(_,el) -> if long el then complete := false
+			| _ -> ()
+		in
+		let rec insert i n =
+			if !table.(i) < 0 || n = 0 then !table.(i) <- !first
+			else insert ((i + 1) land 32767) (n - 1)
+		in
+		let finish e =
+			if !warmup > 0 then begin
+				decr warmup;
+				if !warmup = 0 then begin
+					table := Array.make 32768 (-1);
+					sites := Array.make 131072 stop;
+					first := 0
+				end
+			end else if !complete then begin
+				!sites.(!first) <- e;
+				!sites.(!last) <- stop;
+				insert (slot e) 7;
+				first := !last + 1
+			end;
+			last := !first + 1;
+			complete := !last < Array.length !sites
+		in
+		let rec clean i =
+			let site = !sites.(i) in
+			site == stop || (not (needs_filter site.eexpr) && clean (i + 1))
+		in
+		let rec find e i n =
+			let j = !table.(i) in
+			j >= 0 && (if !sites.(j) == e then clean (j + 1)
+				else n > 0 && find e ((i + 1) land 32767) (n - 1))
+		in
+		let skip e = !warmup = 0 && find e (slot e) 7 in
+		let clear () =
+			table := [||];
+			sites := [||];
+			complete := false;
+			warmup := 32
+		in
+		record,finish,skip,clear
+
 	let apply ctx e =
 		let rec loop e = match e.eexpr with
 		| TFor(v,e1,e2) ->
@@ -1076,7 +1183,7 @@ let save_class_state ~save_state ~js_buffer ctx t =
 			a.a_meta <- List.filter (fun (m,_,_) -> m <> Meta.ValueUsed) a.a_meta
 		)
 
-let run ?(save_state=true) tctx main before_destruction =
+let run ?(save_state=true) ~skip ~clear tctx main before_destruction =
 	let com = tctx.com in
 	let detail_times = Common.defined com DefineList.FilterTimes in
 	let new_types = List.filter (fun t ->
@@ -1115,14 +1222,17 @@ let run ?(save_state=true) tctx main before_destruction =
 	(* PASS 1: general expression filters *)
 	(* Only remapping a loop can introduce new extractors here. *)
 	let remap = ref false in
+	let skip_body = ref false in
 	let filters = [
 		"ForRemap",(fun e ->
-			remap := ForRemap.needs_remap_or_lazifier e;
+			skip_body := not detail_times && skip e;
+			remap := not !skip_body && ForRemap.needs_remap_or_lazifier e;
 			if !remap then ForRemap.apply tctx e else e);
 		"VarLazifier",(fun e -> if !remap then VarLazifier.apply com e else e);
-		"handle_abstract_casts",AbstractCast.handle_abstract_casts tctx;
+		"handle_abstract_casts",(fun e -> if !skip_body then e else AbstractCast.handle_abstract_casts tctx e);
 	] in
 	List.iter (run_expression_filters (timer_label detail_times ["expr 0"]) tctx filters) new_types;
+	clear();
 	(* Collect the prerequisites for the next three checks while fixing
 	   returns. Keep the checks in order so diagnostics are unchanged. *)
 	let checks = {uninitialized = false; type_value = false; field = tctx.curfield; possible_tre = false; may_throw = false; may_construct = false; may_write = false; seen_function = false} in

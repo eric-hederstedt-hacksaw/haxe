@@ -308,9 +308,18 @@ let can_reuse_modules ctx =
 
 let filter ctx tctx before_destruction =
 	let t = Timer.timer ["filters"] in
-	DeprecationCheck.run ctx.com;
+	let skip,clear =
+		if ctx.com.compilation_step > 1 then begin
+			DeprecationCheck.run ctx.com;
+			(fun _ -> false),ignore
+		end else begin
+			let record,finish,skip,clear = Filters.ForRemap.create_checks () in
+			DeprecationCheck.run_recording record finish ctx.com;
+			skip,clear
+		end
+	in
 	let save_state = can_reuse_modules ctx in
-	run_or_diagnose ctx (fun () -> Filters.run ~save_state tctx ctx.com.main before_destruction);
+	run_or_diagnose ctx (fun () -> Filters.run ~save_state ~skip ~clear tctx ctx.com.main before_destruction);
 	t()
 
 let compile ctx actx =
