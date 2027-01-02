@@ -500,3 +500,14 @@ value __wrap_caml_blit_string(value src, value start, value dst, value pos, valu
 #endif
 	return __real_caml_blit_string(src, start, dst, pos, count);
 }
+
+/* Tagged integers have the same signed order as their payloads. PMap
+ * uses polymorphic max on every balance. Avoid the runtime comparison
+ * stack for two immediates; boxed values still need its full semantics. */
+extern value __real_caml_greaterequal(value, value);
+
+value __wrap_caml_greaterequal(value a, value b) {
+	if (Is_long(a) && Is_long(b))
+		return Val_bool(a >= b);
+	return __real_caml_greaterequal(a, b);
+}
