@@ -408,3 +408,43 @@ value __wrap_caml_string_equal(value a, value b) {
 		return Val_false;
 	return __real_caml_string_equal(a, b);
 }
+
+#include <caml/domain.h>
+#include <caml/memory.h>
+#include <caml/signals.h>
+extern value __real_caml_array_make(value, value);
+
+/* OCaml 5.3.0 runtime/array.c. Initialize small uniform arrays between
+ * allocation (which can move init) and the pending-action check (which
+ * can move the result). Leave all other cases to the runtime. */
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+static inline void fill_array(value *dst, mlsize_t size, value x) {
+	const value pair __attribute__((vector_size(16))) = { x, x };
+	mlsize_t i = 0;
+	for (; i + 4 <= size; i += 4) {
+		memcpy(dst + i, &pair, sizeof pair);
+		memcpy(dst + i + 2, &pair, sizeof pair);
+	}
+	if (size & 2) {
+		memcpy(dst + i, &pair, sizeof pair);
+		i += 2;
+	}
+	if (size & 1) dst[i] = x;
+}
+#endif
+
+value __wrap_caml_array_make(value len, value init) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	mlsize_t size = Long_val(len);
+	if (size - 1 < Max_young_wosize && (Is_long(init) || Tag_val(init) != Double_tag)) {
+		/* Scan the result first, as with CAMLlocal1 after CAMLparam2. */
+		value result = Val_unit;
+		CAMLparam3(result, len, init);
+		Alloc_small(result, size, 0, Alloc_small_enter_GC);
+		fill_array(Op_val(result), size, init);
+		caml_process_pending_actions();
+		CAMLreturn(result);
+	}
+#endif
+	return __real_caml_array_make(len, init);
+}
