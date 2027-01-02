@@ -1194,7 +1194,7 @@ module Compile = struct
 			| [] -> raise Internal_match_failure
 			| subject :: subjects -> subject,subjects
 		in
-		let get_column_sigma cases =
+		let general_column cases =
 			let sigma = ConTable.create 0 in
 			let unguarded = ConTable.create 0 in
 			let null = ref [] in
@@ -1216,6 +1216,26 @@ module Compile = struct
 			let sigma = ConTable.fold (fun con arg_positions acc -> (con,ConTable.mem unguarded con,arg_positions) :: acc) sigma [] in
 			let sigma = List.sort (fun ((_,p1),_,_)  ((_,p2),_,_) -> p1.pmin - p2.pmin) sigma in
 			sigma,List.rev !null
+		in
+		let get_column_sigma cases =
+			(* With distinct constructor keys and strictly increasing
+			   source positions there are no replacements or sort ties.
+			   Limit the linear duplicate checks to short columns. *)
+			let rec ordered last rev = function
+				| [] -> List.rev rev
+				| (case,_,(PatConstructor((((ConEnum _ | ConArray _ | ConStatic _ | ConTypeExpr _
+						| ConConst (TInt _ | TFloat _ | TBool _ | TString _)),p) as con),args),_) :: _) :: rest
+						when p.pmin > last ->
+					if List.exists (fun (c,_,_) -> Constructor.equal c con) rev then raise Exit;
+					let positions = snd (List.split args) in
+					ordered p.pmin ((con,case.case_guard = None,positions) :: rev) rest
+				| (_,_,((PatAny | PatVariable _),_) :: _) :: rest -> ordered last rev rest
+				| _ -> raise Exit
+			in
+			match cases with
+			| (_,_,(PatConstructor _,_) :: _) :: _ when List.compare_length_with cases 32 <= 0 ->
+				(try ordered (-1) [] cases,[] with Exit -> general_column cases)
+			| _ -> general_column cases
 		in
 		let sigma,null = get_column_sigma cases in
 		if mctx.match_debug then print_endline (Printf.sprintf "compile_switch:\n\tsubject: %s\n\ttsubjects: %s\n\tcases: %s" (s_expr_pretty subject) (s_subjects subjects) (s_cases cases));
@@ -1369,6 +1389,11 @@ module TexprConverter = struct
 
 	let unify_constructor ctx params t con =
 		match fst con with
+		| ConEnum(en,ef) when params = [] && ctx.type_params = [] && en.e_params = [] && ef.ef_params = [] &&
+				(match t,ef.ef_type with
+				| TEnum(e,[]),(TEnum(r,[]) | TFun(_,TEnum(r,[]))) -> e == en && r == en
+				| _ -> false) ->
+			Some(con,[])
 		| ConEnum(en,ef) ->
 			let t_ef = match follow ef.ef_type with TFun(_,t) -> t | _ -> ef.ef_type in
 			let t_ef = apply_params ctx.type_params params (monomorphs en.e_params (monomorphs ef.ef_params t_ef)) in
@@ -1477,6 +1502,54 @@ module TexprConverter = struct
 		let unmatched = ConTable.fold (fun con _ acc -> con :: acc) h [] in
 		e,unmatched,kind,finiteness
 
+	let general_coverage ctx params e cases =
+		let _,unmatched,kind,finiteness = all_ctors ctx e cases in
+		let unmatched = ExtList.List.filter_map (unify_constructor ctx params e.etype) unmatched in
+		kind,finiteness,unmatched
+
+	(* Direct, parameterless enum results unify without following any
+	   lazy types or binding monomorphs. In that case the order of the
+	   missing constructors is immaterial: we only test for an empty
+	   list or sort their names for a diagnostic. Keep the table order
+	   whenever unification can have effects. *)
+	let coverage ctx params e cases =
+		match e.etype with
+		| TEnum(en,[])
+		| TMono {tm_type = Some (TEnum(en,[]))}
+		| TLazy {contents = LAvailable (TEnum(en,[]))} when en.e_params = [] && ctx.type_params = [] && params = [] &&
+				List.compare_length_with cases 32 <= 0 &&
+				List.for_all (function (ConEnum _,_),_,_ -> true | _ -> false) cases ->
+			(* A clear bit rules out a match. On a hit, check both
+			   declarations because indices can collide. *)
+			let bit ef = 1 lsl (ef.ef_index land (if Sys.int_size = 63 then 31 else 15)) in
+			let mask = List.fold_left (fun mask -> function
+				| (ConEnum(_,ef),_),true,_ -> mask lor bit ef
+				| _ -> mask
+			) 0 cases in
+			let rec covered ef = function
+				| [] -> false
+				| ((ConEnum(c,f),_),true,_) :: _ when c == en && f == ef -> true
+				| _ :: rest -> covered ef rest
+			in
+			let seen = ref 0 in
+			let add ef acc =
+				if mask land bit ef <> 0 && covered ef cases then acc else
+				match ef.ef_type with
+				| TEnum(r,[]) | TFun(_,TEnum(r,[])) when r == en && ef.ef_params = [] ->
+					(* A repeated index could be an alias of the same field. *)
+					if ef.ef_index < 0 || ef.ef_index >= Sys.int_size then raise Exit;
+					let bit = 1 lsl ef.ef_index in
+					if !seen land bit <> 0 then raise Exit;
+					seen := !seen lor bit;
+					((ConEnum(en,ef),null_pos),[]) :: acc
+				| _ -> raise Exit
+			in
+			begin match PMap.fold add en.e_constrs [] with
+			| missing -> SKEnum,RunTimeFinite,missing
+			| exception Exit -> general_coverage ctx params e cases
+			end
+		| _ -> general_coverage ctx params e cases
+
 	let report_not_exhaustive v_lookup e_subject unmatched =
 		let sl = match follow e_subject.etype with
 			| TAbstract({a_impl = Some c} as a,tl) when a.a_enum ->
@@ -1546,8 +1619,7 @@ module TexprConverter = struct
 							| Toplevel -> AfterSwitch,true
 							| AfterSwitch | Deep -> Deep,false
 						in
-						let e_subject,unmatched,kind,finiteness = all_ctors ctx e_subject cases in
-						let unmatched = ExtList.List.filter_map (unify_constructor ctx params e_subject.etype) unmatched in
+						let kind,finiteness,unmatched = coverage ctx params e_subject cases in
 						let loop params dt = match loop dt_rec' params dt with
 							| None ->
 								begin match with_type,finiteness with
