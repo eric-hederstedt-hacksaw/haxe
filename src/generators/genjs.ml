@@ -410,16 +410,31 @@ let print ctx =
 		Rbuffer.add_string ctx.buf s
 	end)
 
-(* Derive the byte expansions from the ordinary string escaper. Each fits
-   in four bytes; the last 256 bytes give their lengths minus one. *)
+(* Derive the byte expansions from the ordinary string escaper. The first 1280
+   bytes store four bytes per character followed by the lengths minus one. *)
 let source_escapes = lazy (
-	let table = Bytes.make 1280 '\000' in
+	let table = Bytes.make 5632 '\000' in
 	for i = 0 to 255 do
 		let s = StringHelper.s_escape (String.make 1 (Char.chr i)) in
 		let n = String.length s in
 		assert (n > 0 && n <= 4);
 		Bytes.blit_string s 0 table (4 * i) n;
 		Bytes.set table (1024 + i) (Char.chr (n - 1))
+	done;
+	(* For each set of escaped bytes in a group of eight, record the
+	   extra length and indices to copy. Lane 8 supplies backslashes. *)
+	for mask = 0 to 255 do
+		let base = 1536 + 16 * mask in
+		let pos = ref 0 in
+		for i = 0 to 7 do
+			if mask land (1 lsl i) <> 0 then begin
+				Bytes.set table (base + !pos) '\008';
+				incr pos
+			end;
+			Bytes.set table (base + !pos) (Char.chr i);
+			incr pos
+		done;
+		Bytes.set table (1280 + mask) (Char.chr (!pos - 8))
 	done;
 	Bytes.unsafe_to_string table
 )
@@ -428,12 +443,7 @@ external escape_source_chunk : bytes -> int -> string -> bytes -> int = "haxe_es
 
 (* Compare a partial input buffer against an already read source without
    allocating a new string for every cache hit. *)
-let rec same_chunk chunk bytes offset i len =
-	if i + 8 <= len then
-		Bytes.get_int64_ne chunk i = Bytes.get_int64_ne bytes (offset + i) &&
-		same_chunk chunk bytes offset (i + 8) len
-	else
-		i = len || (Bytes.get chunk i = Bytes.get bytes (offset + i) && same_chunk chunk bytes offset (i + 1) len)
+external same_chunk : bytes -> string -> int -> int -> bool = "haxe_same_chunk" [@@noalloc]
 
 let write_mappings ctx smap =
 	let basefile = Filename.basename ctx.com.file in
@@ -478,7 +488,7 @@ let write_mappings ctx smap =
 			let n = input ch chunk 0 (Bytes.length chunk) in
 			if n = 0 then begin
 				if offset = String.length raw then raw else String.sub raw 0 offset
-			end else if n <= String.length raw - offset && same_chunk chunk (Bytes.unsafe_of_string raw) offset 0 n then
+			end else if same_chunk chunk raw offset n then
 				compare_source ch raw (offset + n)
 			else begin
 				Buffer.add_substring content raw 0 offset;

@@ -674,15 +674,71 @@ CAMLprim value haxe_comment_text(value text, value start, value limit) {
 	return Val_long(i);
 }
 
+CAMLprim value haxe_same_chunk(value chunk, value raw, value offset, value len) {
+	mlsize_t i = Long_val(offset), n = Long_val(len);
+	mlsize_t size = caml_string_length(raw);
+	return Val_bool(i <= size && n <= size - i && n <= caml_string_length(chunk) &&
+		memcmp(String_val(chunk), String_val(raw) + i, n) == 0);
+}
+
+#if defined(__linux__) && defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include <tmmintrin.h>
+
+/* Shuffle each half of a vector into a sequence of one- and two-byte
+ * expansions. At least four output bytes per input byte are available,
+ * so a complete 16-byte store for each group of eight is safe. */
+static __attribute__((target("ssse3"))) mlsize_t escape_groups(const unsigned char *src,
+		mlsize_t n, const unsigned char *table, unsigned char *dst, mlsize_t *offset) {
+	const __m128i codes = _mm_setr_epi8(-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,table[4*9+1],table[4*10+1],-1,-1,table[4*13+1],-1,-1);
+	const __m128i slash = _mm_set1_epi8(92);
+	mlsize_t i = 0, pos = 0;
+	for (; i + 16 <= n; i += 16) {
+		__m128i x;
+		memcpy(&x, src + i, sizeof(x));
+		__m128i control = _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x);
+		__m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8(34));
+		__m128i special = _mm_or_si128(quote, _mm_cmpeq_epi8(x, slash));
+		unsigned mask = _mm_movemask_epi8(_mm_or_si128(control, special));
+		/* The table handles tab, LF and CR. Leave other controls
+		 * (including 16-31, which share the low nibble) to the scalar loop. */
+		__m128i mapped = _mm_shuffle_epi8(codes, x);
+		__m128i bad = _mm_or_si128(mapped, _mm_cmpgt_epi8(x, _mm_set1_epi8(15)));
+		if (_mm_movemask_epi8(_mm_and_si128(control, bad)))
+			break;
+		x = _mm_or_si128(_mm_and_si128(control, mapped), _mm_andnot_si128(control, x));
+		unsigned high = mask >> 8;
+		mask &= 255;
+		__m128i order, expanded;
+		memcpy(&order, table + 1536 + 16 * mask, sizeof(order));
+		expanded = _mm_shuffle_epi8(_mm_unpacklo_epi64(x, slash), order);
+		memcpy(dst + pos, &expanded, sizeof(expanded));
+		pos += 8 + (table[1280 + mask] & 15);
+		mask = high;
+		memcpy(&order, table + 1536 + 16 * mask, sizeof(order));
+		expanded = _mm_shuffle_epi8(_mm_unpackhi_epi64(x, slash), order);
+		memcpy(dst + pos, &expanded, sizeof(expanded));
+		pos += 8 + (table[1280 + mask] & 15);
+	}
+	*offset = i;
+	return pos;
+}
+#endif
+
 CAMLprim value haxe_escape_source_chunk(value input, value length, value escapes, value output) {
 	mlsize_t n = Long_val(length), pos = 0;
 	if (n > caml_string_length(input) || n > caml_string_length(output) / 4 ||
-			caml_string_length(escapes) != 1280 || input == output || escapes == output)
+			caml_string_length(escapes) != 5632 || input == output || escapes == output)
 		return Val_int(-1);
 	const unsigned char *src = (const unsigned char *)String_val(input);
 	const unsigned char *table = (const unsigned char *)String_val(escapes);
 	unsigned char *dst = (unsigned char *)Bytes_val(output);
-	for (mlsize_t i = 0; i < n; ++i) {
+	mlsize_t i = 0;
+#if defined(__linux__) && defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+	if (__builtin_cpu_supports("ssse3"))
+		pos = escape_groups(src, n, table, dst, &i);
+#endif
+	for (; i < n; ++i) {
 		unsigned c = src[i];
 		memcpy(dst + pos, table + 4 * c, 4);
 		pos += 1 + (table[1024 + c] & 3);
