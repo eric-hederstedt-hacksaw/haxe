@@ -45,6 +45,7 @@ type dce = {
 	mutable t_stack : t list ref;
 	mutable ts_stack : t list;
 	mutable features : (string,(tclass * tclass_field * bool) list) Hashtbl.t;
+	feature_lengths_seen : bool array;
 }
 
 let push_class dce c =
@@ -143,15 +144,37 @@ let rec keep_field dce cf c is_static =
    completed walks for this DCE run only; classes may share a module. *)
 let constructor_slot dce c = c.cl_module.m_id land (Array.length dce.marked_constructors - 1)
 
+(* Feature registrations are complete before marking. Removals can
+   only leave false positives. Check lengths, not cached name contents,
+   and leave oversize concatenations to the original string operations. *)
+let rec possible_feature dce n = function
+	| _ when n > Sys.max_string_length -> true
+	| [] -> dce.feature_lengths_seen.(n land 255)
+	| part :: rest -> possible_feature dce (n + String.length part + 1) rest
+
 let rec check_feature dce s =
-	try
-		let l = Hashtbl.find dce.features s in
-		List.iter (fun (c,cf,stat) ->
-			mark_field dce c cf stat
-		) l;
-		Hashtbl.remove dce.features s;
-	with Not_found ->
-		()
+	if dce.feature_lengths_seen.((String.length s) land 255) then
+		lookup_feature dce s
+
+and lookup_feature dce s =
+	match Hashtbl.find_opt dce.features s with
+	| None -> ()
+	| Some l ->
+		try
+			List.iter (fun (c,cf,stat) ->
+				mark_field dce c cf stat
+			) l;
+			Hashtbl.remove dce.features s;
+		with Not_found ->
+			()
+
+and check_field_feature dce ((pack,cl) as path) name =
+	if possible_feature dce (String.length cl + 1 + String.length name) pack then
+		lookup_feature dce (s_type_path path ^ "." ^ name)
+
+and check_wildcard dce ((pack,cl) as path) =
+	if possible_feature dce (String.length cl + 2) pack then
+		lookup_feature dce (Printf.sprintf "%s.*" (s_type_path path))
 
 and check_and_add_feature dce s =
 	check_feature dce s;
@@ -163,7 +186,7 @@ and add_field dce c cf stat =
 		cf.cf_meta <- (mk_used_meta cf.cf_pos) :: cf.cf_meta;
 		dce.added_fields <- (c,cf,stat) :: dce.added_fields;
 		dce.marked_fields <- cf :: dce.marked_fields;
-		check_feature dce (s_type_path c.cl_path ^ "." ^ cf.cf_name)
+		check_field_feature dce c.cl_path cf.cf_name
 	end
 
 (* mark a field as kept *)
@@ -216,7 +239,7 @@ let rec update_marked_class_fields dce c =
 (* mark a class as kept. If the class has fields marked as @:?keep, make sure to keep them *)
 and mark_class dce c = if not (Meta.has Meta.Used c.cl_meta) then begin
 	c.cl_meta <- (mk_used_meta c.cl_pos) :: c.cl_meta;
-	check_feature dce (Printf.sprintf "%s.*" (s_type_path c.cl_path));
+	check_wildcard dce c.cl_path;
 	update_marked_class_fields dce c;
 end
 
@@ -227,12 +250,12 @@ let rec on_stack t = function
 let rec mark_enum dce e = if not (Meta.has Meta.Used e.e_meta) then begin
 	e.e_meta <- (mk_used_meta e.e_pos) :: e.e_meta;
 	check_and_add_feature dce "has_enum";
-	check_feature dce (Printf.sprintf "%s.*" (s_type_path e.e_path));
+	check_wildcard dce e.e_path;
 	PMap.iter (fun _ ef -> mark_t dce ef.ef_pos ef.ef_type) e.e_constrs;
 end
 
 and mark_abstract dce a = if not (Meta.has Meta.Used a.a_meta) then begin
-	check_feature dce (Printf.sprintf "%s.*" (s_type_path a.a_path));
+	check_wildcard dce a.a_path;
 	a.a_meta <- (mk_used_meta a.a_pos) :: a.a_meta
 end
 
@@ -1015,10 +1038,12 @@ let run ~track_tries com main mode =
 		t_stack = ref [];
 		ts_stack = [];
 		features = Hashtbl.create 0;
+		feature_lengths_seen = Array.make 256 false;
 		curclass = null_class;
 	} in
 	List.iter (fun m ->
 		List.iter (fun (s,v) ->
+			dce.feature_lengths_seen.(String.length s land 255) <- true;
 			if Hashtbl.mem dce.features s then Hashtbl.replace dce.features s (v :: Hashtbl.find dce.features s)
 			else Hashtbl.add dce.features s [v]
 		) m.m_extra.m_if_feature;
