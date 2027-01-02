@@ -771,8 +771,20 @@ let index_expr e =
 			mark e;
 			(match op,e1.eexpr with
 			| (OpEq | OpNotEq),_ -> add (DceEquality(op,e1.etype,e2.etype))
-			| (OpAdd | OpMod | OpUShr | OpAssignOp _),_
-			| OpAssign,(TField(_,(FAnon _ | FDynamic _)) | TArray _) -> add (DceBinop(op,e1,e2))
+			(* Two operand types suffice when there is no special write.
+			   Keep string literal pairs on the ordinary path. *)
+			| OpAdd,_ when not (is_const_string e1 && is_const_string e2) -> add (DceAdd(e1.etype,e2.etype))
+			| OpAssignOp OpAdd,_ when
+				(match e1.eexpr with TArray _ | TField(_,(FAnon _ | FDynamic _)) -> false | _ -> true) &&
+				not (is_const_string e1 && is_const_string e2) -> add (DceAdd(e1.etype,e2.etype))
+			(* += can select a feature before the write. For other writes
+			   only the receiver type or field access has to stay live. *)
+			| OpAssignOp OpAdd,_ -> add (DceBinop(op,e1,e2))
+			| (OpAssign | OpAssignOp _),TArray(receiver,_) -> add (DceArrayWrite(receiver.etype,op))
+			| (OpAssign | OpAssignOp _),TField(_,(FAnon _ | FDynamic _ as fa)) -> add (DceFieldWrite(fa,op))
+			(* Ordinary compound assignments only run check_op. A nested
+			   operator must still be inspected recursively. *)
+			| (OpAdd | OpMod | OpUShr | OpAssignOp (OpMod | OpUShr | OpAssignOp _)),_ -> add (DceBinop(op,e1,e2))
 			| _ -> ());
 			loop e1;
 			loop e2
@@ -799,6 +811,30 @@ let mark_site dce = function
 	| DceStaticCall(c,cf,arg,args) -> check_static_call dce c cf arg args
 	| DceEquality(op,t1,t2) -> check_equality dce op t1 t2
 	| DceBinop(op,e1,e2) -> check_binop dce op e1 e2
+	| DceArrayWrite(t,op) ->
+		begin match t with
+		| TDynamic None ->
+			check_op dce op;
+			check_and_add_feature dce "dynamic_array_write"
+		| _ when is_array t -> check_and_add_feature dce "array_write"
+		| _ -> check_op dce op
+		end
+	| DceFieldWrite(fa,op) ->
+		check_op dce op;
+		begin match fa with
+		| FDynamic _ -> check_dynamic_write dce fa
+		| FAnon cf ->
+			if Meta.has Meta.Optional cf.cf_meta then
+				check_anon_optional_write dce fa
+			else
+				check_anon_write dce fa
+		| _ -> assert false
+		end
+	| DceAdd(t1,t2) ->
+		if is_dynamic t1 || is_dynamic t2 then
+			check_and_add_feature dce "add_dynamic"
+		else if is_string t1 || is_string t2 then
+			check_and_add_feature dce "unsafe_string_concat"
 	| DceNew c -> mark_new dce c
 	| DceArrayRead t -> check_array_read dce t
 	| DceExpr e -> expr dce e

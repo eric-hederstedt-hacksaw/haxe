@@ -225,6 +225,9 @@ and dce_site =
 	| DceStaticCall of tclass * tclass_field * texpr * texpr list
 	| DceEquality of Ast.binop * t * t
 	| DceBinop of Ast.binop * texpr * texpr
+	| DceArrayWrite of t * Ast.binop
+	| DceFieldWrite of tfield_access * Ast.binop
+	| DceAdd of t * t
 	| DceNew of tclass
 	| DceArrayRead of t
 	| DceExpr of texpr
