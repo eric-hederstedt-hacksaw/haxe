@@ -338,6 +338,33 @@ class ['key,'value] hashtbl_lookup = object(self)
 		Hashtbl.clear lut
 end
 
+external hash_path : int -> path -> int = "haxe_path_hash" [@@noalloc]
+
+(* Keep the original seed, key hashes and traversal order. Path
+   components can alias resource bytes, so read them on every lookup. *)
+module ModulePaths = Hashtbl.MakeSeeded(struct
+	type t = path
+	let equal (a,x) (b,y) = String.compare x y = 0 && compare a b = 0
+
+	(* Hashtbl.MakeSeeded expects hash on OCaml 4 and seeded_hash on OCaml 5. *)
+	let hash = hash_path
+	let[@warning "-32"] seeded_hash = hash
+end)
+
+class ['v] path_lookup = object
+	inherit [path,'v] lookup
+	val lut : 'v ModulePaths.t = ModulePaths.create 0
+
+	method add key value = ModulePaths.replace lut key value
+	method remove key = ModulePaths.remove lut key
+	method find key = ModulePaths.find lut key
+	method mem key = ModulePaths.mem lut key
+	method iter f = ModulePaths.iter f lut
+	method fold : 'a . (path -> 'v -> 'a -> 'a) -> 'a -> 'a = fun f acc ->
+		ModulePaths.fold f lut acc
+	method clear = ModulePaths.clear lut
+end
+
 type context = {
 	compilation_step : int;
 	mutable stage : compiler_stage;
@@ -817,8 +844,8 @@ let create compilation_step cs version args =
 		types = [];
 		callbacks = new compiler_callbacks;
 		modules = [];
-		module_lut = new hashtbl_lookup;
-		module_nonexistent_lut = new hashtbl_lookup;
+		module_lut = new path_lookup;
+		module_nonexistent_lut = new path_lookup;
 		type_to_module = new hashtbl_lookup;
 		main = None;
 		flash_version = 10.;
@@ -910,7 +937,7 @@ let clone com is_macro_context =
 		parser_cache = new hashtbl_lookup;
 		module_to_file = new hashtbl_lookup;
 		overload_cache = new hashtbl_lookup;
-		module_lut = new hashtbl_lookup;
+		module_lut = new path_lookup;
 		type_to_module = new hashtbl_lookup;
 	}
 

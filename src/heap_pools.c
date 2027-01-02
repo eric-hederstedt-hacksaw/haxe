@@ -330,10 +330,9 @@ static inline uint32_t mix_word(uint32_t h, uint32_t word) {
 	return (h << 13 | h >> 19) * 5 + 0xe6546b64U;
 }
 
-static value hash_string(value seed, value s) {
+static inline uint32_t mix_string(uint32_t h, value s) {
 	mlsize_t last = Bosize_val(s) - 1;
 	mlsize_t len = last - Byte_u(s, last);
-	uint32_t h = Int_val(seed);
 	if (len) {
 		mlsize_t i = 0;
 		uint32_t word;
@@ -346,7 +345,10 @@ static value hash_string(value seed, value s) {
 		memcpy(&word, String_val(s) + i, sizeof(word));
 		h = mix_word(h, word & (UINT32_MAX >> (8 * (-len & 3))));
 	}
-	h ^= (uint32_t)len;
+	return h ^ (uint32_t)len;
+}
+
+static inline value finish_hash(uint32_t h) {
 	h = (h ^ (h >> 16)) * 0x85ebca6bU;
 	h = (h ^ (h >> 13)) * 0xc2b2ae35U;
 	return Val_int((h ^ (h >> 16)) & 0x3fffffffU);
@@ -356,8 +358,29 @@ static value hash_string(value seed, value s) {
  * A positive count lets us hash a string root without building the queue. */
 value __wrap_caml_hash(value count, value limit, value seed, value v) {
 	if (Long_val(count) > 0 && Is_block(v) && Tag_val(v) == String_tag)
-		return hash_string(seed, v);
+		return finish_hash(mix_string(Int_val(seed), v));
 	return __real_caml_hash(count, limit, seed, v);
+}
+
+/* Hashtbl.seeded_hash on a string list * string. The first list
+ * cell precedes the name in breadth-first order. The remaining
+ * strings alternate with list cells until ten leaves are consumed. */
+value __wrap_haxe_path_hash(value seed, value path) {
+	const uint32_t pair = 2U << HEADER_WOSIZE_SHIFT;
+	uint32_t h = mix_word(Int_val(seed), pair);
+	value pack = Field(path, 0), name = Field(path, 1);
+	if (pack == Val_emptylist)
+		return finish_hash(mix_string(mix_word(h, Val_emptylist), name));
+	h = mix_string(mix_word(h, pair), name);
+	for (int left = 9; ; --left) {
+		h = mix_string(h, Field(pack, 0));
+		if (left == 1)
+			return finish_hash(h);
+		pack = Field(pack, 1);
+		if (pack == Val_emptylist)
+			return finish_hash(mix_word(h, Val_emptylist));
+		h = mix_word(h, pair);
+	}
 }
 
 /* Most names differ in the first four bytes. Even an empty OCaml string

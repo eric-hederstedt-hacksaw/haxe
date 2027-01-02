@@ -104,7 +104,7 @@ type state = {
 }
 
 let rec find_state p = function
-	| Some s when s.state_path != p && s.state_path <> p -> find_state p s.next
+	| Some s when s.state_path != p && (String.compare (snd s.state_path) (snd p) <> 0 || fst s.state_path <> fst p) -> find_state p s.next
 	| state -> state
 
 module PreviousModules = Hashtbl.Make(struct
@@ -147,7 +147,7 @@ let sort_types com (modules : (path,module_def) lookup) =
 
 	let rec loop t =
 		let p = t_path t in
-		let i = Hashtbl.hash p mod Array.length states in
+		let i = hash_path 0 p mod Array.length states in
 		match find_state p states.(i) with
 		| Some {generating = false} -> ()
 		| Some _ ->
