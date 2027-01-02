@@ -389,16 +389,13 @@ let spr_token ctx s =
    the surrounding punctuation or scanning the identifier a second time. *)
 let spr_delimited ctx c s =
 	ctx.separator <- false;
-	Rbuffer.add_char ctx.buf c;
-	Rbuffer.add_string ctx.buf s;
-	Rbuffer.add_char ctx.buf c;
+	Rbuffer.add_delimited ctx.buf c s;
 	advance_column ctx (String.length s + 2)
 
 let spr_field ctx s =
 	if valid_js_ident s then begin
 		ctx.separator <- false;
-		Rbuffer.add_char ctx.buf '.';
-		Rbuffer.add_string ctx.buf s;
+		Rbuffer.add_prefixed ctx.buf '.' s;
 		advance_column ctx (String.length s + 1)
 	end else
 		spr ctx (bracket_field s)
@@ -538,8 +535,7 @@ let write_mappings ctx smap =
    new line once, without formatting and scanning a temporary string. *)
 let start_line ctx =
 	ctx.separator <- false;
-	Rbuffer.add_char ctx.buf '\n';
-	Rbuffer.add_string ctx.buf ctx.tabs;
+	Rbuffer.add_prefixed ctx.buf '\n' ctx.tabs;
 	match ctx.smap with
 	| None -> ()
 	| Some smap ->
@@ -547,18 +543,18 @@ let start_line ctx =
 		smap.output_current_col <- String.length ctx.tabs
 
 let newline ctx =
-	(match Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) with
+	(match Rbuffer.last ctx.buf with
 	| '}' | '{' | ':' | ';' when not ctx.separator -> ()
 	| _ -> Rbuffer.add_char ctx.buf ';');
 	start_line ctx
 
 let newprop ctx =
-	let comma = Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) <> '{' in
+	let comma = Rbuffer.last ctx.buf <> '{' in
 	start_line ctx;
 	if comma then spr ctx ","
 
 let semicolon ctx =
-	match Rbuffer.nth ctx.buf (Rbuffer.length ctx.buf - 1) with
+	match Rbuffer.last ctx.buf with
 	| '}' when not ctx.separator -> ()
 	| _ -> spr ctx ";"
 

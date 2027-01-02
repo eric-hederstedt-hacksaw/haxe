@@ -198,6 +198,39 @@ let add_string b s =
   end else
     safe_add_substring b s 0 len
 
+let last b =
+  let n = length b in
+  if n > 0 && b.position > 0 then
+    Bytes.unsafe_get b.buffer (b.position - 1)
+  else
+    nth b (n - 1)
+
+(* Check the whole write once when it fits. At a chunk boundary
+   keep the same sequence of writes and the same rope split. *)
+let add_prefixed b c s =
+  let pos = b.position and len = String.length s in
+  if pos >= 0 && len + 1 <= b.capacity - pos then begin
+    Bytes.unsafe_set b.buffer pos c;
+    Bytes.unsafe_blit (Bytes.unsafe_of_string s) 0 b.buffer (pos + 1) len;
+    b.position <- pos + len + 1
+  end else begin
+    add_char b c;
+    add_string b s
+  end
+
+let add_delimited b c s =
+  let pos = b.position and len = String.length s in
+  if pos >= 0 && len + 2 <= b.capacity - pos then begin
+    Bytes.unsafe_set b.buffer pos c;
+    Bytes.unsafe_blit (Bytes.unsafe_of_string s) 0 b.buffer (pos + 1) len;
+    Bytes.unsafe_set b.buffer (pos + len + 1) c;
+    b.position <- pos + len + 2
+  end else begin
+    add_char b c;
+    add_string b s;
+    add_char b c
+  end
+
 let add_buffer b b2 =
   if b.position > 0 then move_buffer_to_rope b;
   (* now we have b.position = 0 *)

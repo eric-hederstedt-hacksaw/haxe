@@ -32,6 +32,9 @@ val add_char : t -> char -> unit
 
 val add_substring : t -> string -> int -> int -> unit
 val add_string : t -> string -> unit
+val last : t -> char
+val add_prefixed : t -> char -> string -> unit
+val add_delimited : t -> char -> string -> unit
 val add_buffer : t -> t -> unit
 
 val add_channel : t -> in_channel -> int -> unit
