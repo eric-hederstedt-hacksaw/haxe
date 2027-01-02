@@ -448,3 +448,55 @@ value __wrap_caml_array_make(value len, value init) {
 #endif
 	return __real_caml_array_make(len, init);
 }
+
+extern value __real_caml_blit_bytes(value, value, value, value, value);
+extern value __real_caml_blit_string(value, value, value, value, value);
+
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+/* Short OCaml string and byte blits. The source can alias the destination,
+ * so read both ends entirely before the first store, as in memmove. */
+static inline int short_move(value src, value start, value dst, value pos, value count) {
+	mlsize_t n = Long_val(count);
+	if (n > 16 || !caml_domain_alone())
+		return 0;
+	const unsigned char *s = Bytes_val(src) + Long_val(start);
+	unsigned char *d = Bytes_val(dst) + Long_val(pos);
+	if (n >= 8) {
+		uint64_t a, b;
+		memcpy(&a, s, 8);
+		memcpy(&b, s + n - 8, 8);
+		memcpy(d, &a, 8);
+		memcpy(d + n - 8, &b, 8);
+	} else if (n >= 4) {
+		uint32_t a, b;
+		memcpy(&a, s, 4);
+		memcpy(&b, s + n - 4, 4);
+		memcpy(d, &a, 4);
+		memcpy(d + n - 4, &b, 4);
+	} else {
+		if (n) {
+			unsigned char a = s[0], b = s[n / 2], c = s[n - 1];
+			d[0] = a;
+			d[n / 2] = b;
+			d[n - 1] = c;
+		}
+	}
+	return 1;
+}
+#endif
+
+value __wrap_caml_blit_bytes(value src, value start, value dst, value pos, value count) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	if (short_move(src, start, dst, pos, count))
+		return Val_unit;
+#endif
+	return __real_caml_blit_bytes(src, start, dst, pos, count);
+}
+
+value __wrap_caml_blit_string(value src, value start, value dst, value pos, value count) {
+#if defined(FAST_HEAP) && !defined(CAML_INSTR)
+	if (short_move(src, start, dst, pos, count))
+		return Val_unit;
+#endif
+	return __real_caml_blit_string(src, start, dst, pos, count);
+}
