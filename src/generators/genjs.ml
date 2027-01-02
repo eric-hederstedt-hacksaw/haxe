@@ -74,6 +74,7 @@ type ctx = {
 	mutable catch_vars : texpr list;
 	mutable deprecation_context : DeprecationCheck.deprecation_context;
 	log_type : module_type Lazy.t;
+	mutable snapshots : string array;
 }
 
 type object_store = {
@@ -504,6 +505,32 @@ let write_mappings ctx smap =
 				Buffer.contents content
 			end
 		in
+		let cache_scratch = lazy (Bytes.create (4 * Bytes.length chunk)) in
+		(* Only escape changed sources, after the read and close have both
+		   succeeded. Every escape expands its input, so an unchanged length
+		   means we can keep the raw string itself. *)
+		let escape_cached raw =
+			let scratch = Lazy.force cache_scratch in
+			let table = Lazy.force source_escapes in
+			let len = String.length raw in
+			if len <= Bytes.length scratch / 4 then begin
+				let n = escape_source_chunk (Bytes.unsafe_of_string raw) len table scratch in
+				if n < 0 then assert false;
+				if n = len then raw else Bytes.sub_string scratch 0 n
+			end else begin
+				Buffer.clear content;
+				let rec append offset =
+					let size = min (Bytes.length chunk) (len - offset) in
+					Bytes.blit_string raw offset chunk 0 size;
+					let n = escape_source_chunk chunk size table scratch in
+					if n < 0 then assert false;
+					Buffer.add_subbytes content scratch 0 n;
+					if offset + size < len then append (offset + size)
+				in
+				append 0;
+				if Buffer.length content = len then raw else Buffer.contents content
+			end
+		in
 		let read_source file =
 			Buffer.clear content;
 			let ch = open_in_bin file in
@@ -515,7 +542,7 @@ let write_mappings ctx smap =
 			| Some (previous,current) ->
 				let ((old,_) as entry) = try Hashtbl.find previous file with Not_found -> "","" in
 				let raw = Std.finally close (fun ch -> compare_source ch old 0) ch in
-				let entry = if old == raw then entry else raw,StringHelper.s_escape raw in
+				let entry = if old == raw then entry else raw,escape_cached raw in
 				Hashtbl.add current file entry;
 				Some (snd entry)
 		in
@@ -1519,6 +1546,7 @@ type body_guard =
 	| StaticOwner of tclass * static_kind * body_guard
 	| ParentClass of tclass * body_guard
 	| PlainArgument of tvar * body_guard
+	| CheckedCast of body_guard
 	| EnumName of tenum_field * string * body_guard
 	| ParameterName of tenum_field * int * string * body_guard
 	| PushOwner of tclass * bool * body_guard
@@ -1608,18 +1636,27 @@ let parameter_name f i =
 	| _ -> raise_notrace Exit
 
 (* Only the final argument with no default can trigger a rest-argument
-   rewrite. A pending lazy or a typedef must go through gen_function;
+   rewrite. Only parameterless aliases need no substitution;
    never force a type while validating a saved body. *)
 let plain_argument v =
 	let rec ready depth t = match t with
 		| TMono {tm_type = Some t} | TLazy {contents = LAvailable t}
+		| TType({t_params = []; t_type = t},[])
 		| TAbstract({a_path = [],"Null"},[t]) -> depth > 0 && ready (depth - 1) t
 		| TLazy _ | TType _ -> false
 		| _ -> not (ExtType.is_rest t)
 	in
 	ready 8 v.v_type
 
+(* A checked cast creates a fresh copy of null_class with a fixed
+   js.Boot path. Only reuse the recorded accessor input while the live
+   template still selects the ordinary, non-extern path. The destination
+   type itself is checked by the ordered accessor replay. *)
+let plain_boot () =
+	null_class.cl_kind = KNormal && not (has_class_flag null_class CExtern)
+
 let rec valid_guard ctx = function
+	| CheckedCast rest -> plain_boot () && valid_guard ctx rest
 	| EndGuards -> true
 	| PlainArgument(v,rest) -> plain_argument v && valid_guard ctx rest
 	| Literal(s,n,rest) -> String.equal s n && valid_guard ctx rest
@@ -1665,7 +1702,21 @@ let valid_source smap s =
 
 (* Strings can alias bytes held by a macro resource. A pointer to the
    original literal or name is not a snapshot of its contents. *)
-let snapshot s = Bytes.unsafe_to_string (Bytes.of_string s)
+let copy_string s = Bytes.unsafe_to_string (Bytes.of_string s)
+
+(* This table belongs to a single generation. Only publish private
+   copies, never the input, even on a collision. Large literals bypass
+   the table so that abandoned guards cannot pin large buffers. *)
+let snapshot ctx s =
+	if String.length s > 256 then copy_string s else
+	let table = ctx.snapshots in
+	let i = Hashtbl.hash s land (Array.length table - 1) in
+	let saved = table.(i) in
+	if String.equal s saved then saved else begin
+		let saved = copy_string s in
+		table.(i) <- saved;
+		saved
+	end
 
 let guards ctx smap arrays body =
 	let guards = ref EndGuards and files = ref [] in
@@ -1679,11 +1730,11 @@ let guards ctx smap arrays body =
 		recent.(i) <- item
 	in
 	let require b = if not b then raise_notrace Exit in
-	let budget = ref 65536 and nodes = ref 4096 in
+	let budget = ref 262144 and nodes = ref 32768 in
 	let save s =
 		budget := !budget - String.length s;
 		require (!budget >= 0);
-		snapshot s
+		snapshot ctx s
 	in
 	let rec known name = function
 		| [] -> false
@@ -1750,11 +1801,14 @@ let guards ctx smap arrays body =
 			| Some (c,_) -> guards := ParentClass(c,!guards)
 			| None -> raise_notrace Exit)
 		| TIdent s ->
-			(* Intrinsics can query features, warn, or read resources. *)
-			require (String.length s = 0 || (s.[0] <> '_' && s.[0] <> '`'));
+			(* __define_feature__ only emits its second argument. Other
+			   intrinsics can query features, warn, or read resources. *)
+			require (String.length s = 0 || (s.[0] <> '_' && s.[0] <> '`') || s = "__define_feature__");
 			literal s
-		| TFor _
-		| TCast(_,Some _) | TMeta((Meta.LoopLabel,_,_),_) ->
+		| TCast(_,Some _) ->
+			require (plain_boot ());
+			guards := CheckedCast !guards
+		| TFor _ | TMeta((Meta.LoopLabel,_,_),_) ->
 			raise_notrace Exit
 		| TEnumParameter(_,f,i) ->
 			if not arrays then guards := ParameterName(f,i,save (parameter_name f i),!guards)
@@ -1806,7 +1860,7 @@ let guards ctx smap arrays body =
 			require (s.index = i && s.lines == l));
 		visit body;
 		Some (!files,!guards,!budget)
-	with Exit -> None
+	with Exit | Stack_overflow -> None
 
 let capture_source s =
 	s.after <- s.lines.Lexer.llast;
@@ -1882,6 +1936,7 @@ let emit_body saved smap ctx e =
 	| None when not !modern_keywords -> ordinary ()
 	| None ->
 		prefetch_js_field hints;
+		if Array.length ctx.snapshots = 0 then ctx.snapshots <- Array.make 1024 "";
 		match guards ctx smap enum e with
 		| None -> saved.se_generated <- Some AlwaysEmit; gen_expr ctx e
 		| Some (files,checks,limit) ->
@@ -1893,7 +1948,7 @@ let emit_body saved smap ctx e =
 				let s = accessor t in
 				if !budget >= 0 then begin
 					budget := !budget - String.length s;
-					if !budget >= 0 then accesses := (t,snapshot s) :: !accesses
+					if !budget >= 0 then accesses := (t,snapshot ctx s) :: !accesses
 				end;
 				s
 			);
@@ -1903,13 +1958,13 @@ let emit_body saved smap ctx e =
 				| exception exn -> ctx.type_accessor <- accessor; raise exn
 			in
 			if ctx.open_values <> values || ctx.separator || !budget < 0 ||
-				Rbuffer.length ctx.buf - n > 65536 || mapping_length smap - m > 65536 then
+				Rbuffer.length ctx.buf - n > 262144 || mapping_length smap - m > 262144 then
 				saved.se_generated <- Some AlwaysEmit
 			else begin
 				List.iter capture_source files;
 				let code = appended ctx.buf n and mappings = appended_mappings smap m in
 				saved.se_generated <- Some (SavedBody {
-					tabs = snapshot ctx.tabs; arrays = enum; current; initial; files; checks;
+					tabs = snapshot ctx ctx.tabs; arrays = enum; current; initial; files; checks;
 					accesses = List.rev !accesses; features; code; mappings; pending; capacity = Bytes.length smap.mapping_buf;
 					remaining = smap.mapping_pos; last = cursor smap
 				})
@@ -1918,7 +1973,7 @@ let emit_body saved smap ctx e =
 let gen_field_expr gen ctx c cf e =
 	match cf.cf_saved_expr,e.eexpr,ctx.smap with
 	| Some saved,TFunction fn,Some smap when e == saved.se_expr && ctx.es_version = 5 &&
-			Array.length saved.se_js_hints >= 16 && Array.length saved.se_js_hints < 4096 &&
+			Array.length saved.se_js_hints >= 16 &&
 			c.cl_module.m_extra.m_processed <> 0 && c.cl_module.m_extra.m_processed < ctx.com.compilation_step ->
 		let mapping = add_mapping ctx e in
 		let emit ctx f body =
@@ -2542,6 +2597,7 @@ let alloc_ctx com es_version =
 		id_counter = 0;
 		open_values = 0;
 		recording = None;
+		snapshots = [||];
 		type_accessor = (fun _ -> die "" __LOC__);
 		separator = false;
 		found_expose = false;
