@@ -16,6 +16,9 @@ type t = {
 	ctx : context;
 	(* The scope stack. *)
 	mutable scopes : scope list;
+	(* The first few local slots, in declaration order. Popping a scope
+	   shortens the live prefix and later declarations reuse its slots. *)
+	slot_ids : int array;
 	(* The captured variables declared in this context. Maps variable IDs to capture slots. *)
 	mutable captures : (int,int * bool) Hashtbl.t;
 	(* The current number of locals. *)
@@ -43,6 +46,7 @@ let var_info_of_var var =
 let create ctx = {
 	ctx = ctx;
 	scopes = [];
+	slot_ids = Array.make 32 0;
 	captures = Hashtbl.create 0;
 	num_locals = 0;
 	max_num_locals = 0;
@@ -76,7 +80,8 @@ let pop_scope jit = match jit.scopes with
 		Globals.die "" __LOC__
 
 (* Increases number of locals and updates maximum number of locals if necessary *)
-let increase_num_locals jit =
+let increase_num_locals jit id =
+	if jit.num_locals < Array.length jit.slot_ids then jit.slot_ids.(jit.num_locals) <- id;
 	jit.num_locals <- jit.num_locals + 1;
 	if jit.num_locals > jit.max_num_locals then jit.max_num_locals <- jit.num_locals
 
@@ -95,7 +100,7 @@ let add_local jit var = match jit.scopes with
 	| scope :: _ ->
 		let i = Hashtbl.length scope.locals in
 		Hashtbl.add scope.locals var.v_id i;
-		increase_num_locals jit;
+		increase_num_locals jit var.v_id;
 		let slot = scope.local_offset + i in
 		if jit.ctx.debug.support_debugger then begin
 			if Typecore.is_gen_local var then var.v_name <- "_g" ^ String.sub var.v_name 1 (String.length var.v_name - 1);
@@ -130,7 +135,7 @@ let declare_local_this jit = match jit.scopes with
 	| scope :: _ ->
 		let i = Hashtbl.length scope.locals in
 		Hashtbl.add scope.locals 0 i;
-		increase_num_locals jit;
+		increase_num_locals jit 0;
 		if jit.ctx.debug.support_debugger then begin
 			Hashtbl.replace scope.local_ids "this" 0;
 			Hashtbl.replace scope.local_infos 0 { vi_name = "this"; vi_pos = Globals.null_pos; vi_generated = false }
@@ -138,7 +143,7 @@ let declare_local_this jit = match jit.scopes with
 		Local i
 
 (* Gets the slot of variable id [vid] in context [jit]. *)
-let get_slot_raise jit vid =
+let find_scoped_slot jit vid =
 	let rec loop scopes = match scopes with
 		| [] -> raise Not_found
 		| scope :: scopes ->
@@ -148,6 +153,19 @@ let get_slot_raise jit vid =
 				loop scopes
 	in
 	loop jit.scopes
+
+let rec find_local_slot ids vid i =
+	if i < 0 then raise Not_found
+	else if ids.(i) = vid then i
+	else find_local_slot ids vid (i - 1)
+
+(* A later declaration shadows an earlier one, even in the same scope.
+   Fall back to the scope tables when the prefix is incomplete. *)
+let get_slot_raise jit vid =
+	let n = jit.num_locals in
+	let ids = jit.slot_ids in
+	if n > Array.length ids then find_scoped_slot jit vid
+	else find_local_slot ids vid (n - 1)
 
 let get_slot jit vid p =
 	try get_slot_raise jit vid
