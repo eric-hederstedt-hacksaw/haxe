@@ -27,6 +27,8 @@ type sourcemap = {
 	sources_hash : (string, int * Lexer.lexer_file) Hashtbl.t;
 	mutable last_source : (string * (int * Lexer.lexer_file)) option;
 	mappings : Rbuffer.t;
+	mapping_buf : bytes;
+	mutable mapping_pos : int;
 
 	mutable source_last_pos : sourcemap_pos;
 	mutable print_comma : bool;
@@ -209,36 +211,79 @@ let unsupported p = abort "This expression cannot be compiled to Javascript" p
 
 let base64_digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-let rec write_vlq buf vlq =
+(* Copy a completed window into the rope; no slices of the scratch
+   array survive the call to add_substring. *)
+let flush_mappings smap =
+	Rbuffer.add_substring smap.mappings (Bytes.unsafe_to_string smap.mapping_buf) 0 smap.mapping_pos;
+	smap.mapping_pos <- 0
+
+let write_mapping_break smap =
+	if smap.mapping_pos = Bytes.length smap.mapping_buf then flush_mappings smap;
+	Bytes.set smap.mapping_buf smap.mapping_pos ';';
+	smap.mapping_pos <- smap.mapping_pos + 1
+
+let rec write_vlq buf i vlq =
 	let digit = vlq land 31 in
 	let next = vlq asr 5 in
 	if next > 0 then begin
-		Rbuffer.add_char buf (String.unsafe_get base64_digits (digit lor 32));
-		if next < 32 then Rbuffer.add_char buf (String.unsafe_get base64_digits next)
-		else write_vlq buf next
-	end else
-		Rbuffer.add_char buf (String.unsafe_get base64_digits digit)
+		Bytes.unsafe_set buf i (String.unsafe_get base64_digits (digit lor 32));
+		write_vlq buf (i + 1) next
+	end else begin
+		Bytes.unsafe_set buf i (String.unsafe_get base64_digits digit);
+		i + 1
+	end
 
-(* Single-digit VLQs for deltas -15 through 15, with the sign in bit 0. *)
 let single_digits = "fdbZXVTRPNLJHFDACEGIKMOQSUWYace"
 
-let[@inline] base64_vlq buf number =
-	if number >= -15 && number <= 15 then
-		Rbuffer.add_char buf (String.unsafe_get single_digits (number + 15))
-	else
-		write_vlq buf (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
+let[@inline never] write_delta buf i number =
+	if number >= -15 && number <= 15 then begin
+		Bytes.unsafe_set buf i (String.unsafe_get single_digits (number + 15));
+		i + 1
+	end else
+		write_vlq buf i (if number < 0 then ((-number) lsl 1) + 1 else number lsl 1)
+
+(* For deltas -256 through 255, the low two bytes hold the digits
+   and the high bits hold the length. Store only the low 16 bits.
+   The next write overwrites the unused byte of a single digit. *)
+let short_vlqs = Array.init 512 (fun j ->
+	let n = j - 256 in
+	let vlq = if n < 0 then ((-n) lsl 1) + 1 else n lsl 1 in
+	let digit i = Char.code base64_digits.[i] in
+	if vlq < 32 then (1 lsl 16) lor digit vlq
+	else (2 lsl 16) lor (digit (vlq lsr 5) lsl 8) lor digit (32 lor (vlq land 31))
+)
+
+let[@inline] write_short_vlq buf i j =
+	let code = Array.unsafe_get short_vlqs j in
+	Bytes.set_uint16_le buf i code;
+	i + (code lsr 16)
 
 let encode_mapping smap pos =
-	if smap.print_comma then
-		Rbuffer.add_char smap.mappings ','
-	else
+	(* Four OCaml ints take at most 4 * 13 digits plus a comma. *)
+	let buf = smap.mapping_buf in
+	if smap.mapping_pos > Bytes.length buf - 53 then flush_mappings smap;
+	let i = smap.mapping_pos in
+	let i = if smap.print_comma then begin
+		Bytes.unsafe_set buf i ',';
+		i + 1
+	end else begin
 		smap.print_comma <- true;
-
-	base64_vlq smap.mappings (smap.output_current_col - smap.output_last_col);
-	base64_vlq smap.mappings (pos.file - smap.source_last_pos.file);
-	base64_vlq smap.mappings (pos.line - smap.source_last_pos.line);
-	base64_vlq smap.mappings (pos.col - smap.source_last_pos.col);
-
+		i
+	end in
+	let last = smap.source_last_pos in
+	let a = smap.output_current_col - smap.output_last_col and b = pos.file - last.file in
+	let c = pos.line - last.line and d = pos.col - last.col in
+	smap.mapping_pos <- (if ((a + 256) lor (b + 256) lor (c + 256) lor (d + 256)) lsr 9 = 0 then begin
+		let i = write_short_vlq buf i (a + 256) in
+		let i = write_short_vlq buf i (b + 256) in
+		let i = write_short_vlq buf i (c + 256) in
+		write_short_vlq buf i (d + 256)
+	end else begin
+		let i = write_delta buf i a in
+		let i = write_delta buf i b in
+		let i = write_delta buf i c in
+		write_delta buf i d
+	end);
 	smap.source_last_pos <- pos;
 	smap.output_last_col <- smap.output_current_col
 
@@ -284,7 +329,7 @@ let restore_mapping ctx old =
 	| _ -> ()
 
 let start_mapped_line smap =
-	Rbuffer.add_char smap.mappings ';';
+	write_mapping_break smap;
 	smap.output_last_col <- 0;
 	smap.output_current_col <- 0;
 	smap.print_comma <- false;
@@ -473,6 +518,7 @@ let write_mappings ctx smap =
 	end;
 	output_string channel "\"names\":[],\n";
 	output_string channel "\"mappings\":\"";
+	flush_mappings smap;
 	Rbuffer.output_buffer channel smap.mappings;
 	output_string channel "\"\n";
 	output_string channel "}";
@@ -2024,6 +2070,8 @@ let alloc_ctx com es_version =
 				sources_hash = Hashtbl.create 0;
 				last_source = None;
 				mappings = Rbuffer.create 16000;
+				mapping_buf = Bytes.create 16000;
+				mapping_pos = 0;
 				current_expr = unmapped;
 			}
 		else
